@@ -61,6 +61,8 @@ pub struct Parser<'a> {
     para: Vec<Inline>,
     para_align: Option<Align>,
     para_indent: bool,
+    math_bold: bool,
+    progress_total: usize,
 }
 
 pub struct ParseResult {
@@ -74,6 +76,7 @@ pub fn parse_document(
     aux: &AuxData,
     bib: &mut BibState,
 ) -> ParseResult {
+    let progress_total = toks.len();
     let mut p = Parser {
         st,
         cur: Cursor::new(toks),
@@ -96,6 +99,8 @@ pub fn parse_document(
         para: vec![],
         para_align: None,
         para_indent: true,
+        math_bold: false,
+        progress_total,
     };
     p.run();
     let mut doc = Document::new();
@@ -177,8 +182,15 @@ fn is_block_start(t: &Token) -> bool {
 }
 
 impl<'a> Parser<'a> {
+    fn report_progress(&self) {
+        if self.cur.toks.len() == self.progress_total {
+            self.st.report_progress(self.cur.pos);
+        }
+    }
+
     fn run(&mut self) {
         loop {
+            self.report_progress();
             self.skip_junk();
             if self.cur.at_end() || self.stop_document {
                 break;
@@ -186,6 +198,7 @@ impl<'a> Parser<'a> {
             self.parse_block();
         }
         self.flush_para();
+        self.report_progress();
     }
 
     fn parse_blocks_inner(&mut self, stop: &dyn Fn(&Token) -> bool) {
@@ -477,6 +490,7 @@ impl<'a> Parser<'a> {
         }
 
         while let Some(t) = self.cur.peek().cloned() {
+            self.report_progress();
             if extra_stop(&t) || is_block_start(&t) {
                 break;
             }

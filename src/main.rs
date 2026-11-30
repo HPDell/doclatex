@@ -5,11 +5,13 @@ mod engine;
 mod math;
 mod model;
 mod parse;
+mod progress;
 mod token;
 
 use aux::AuxData;
 use bib::BibState;
 use engine::{Expander, State};
+use progress::Progress;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
@@ -28,7 +30,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => {
-                println!("doclatex — compile LaTeX directly to Microsoft Word\n\nUsage: doclatex <input.tex> [-o <output.docx>] [-v]\n\nOptions:\n  -o, --output <output.docx>  Set the output path\n  -v, --verbose              Show compilation progress\n  -h, --help                 Show this help\n  -V, --version              Show the version\n\nThe converter performs two passes and writes a .aux file beside the input.");
+                println!("doclatex — compile LaTeX directly to Microsoft Word\n\nUsage: doclatex <input.tex> [-o <output.docx>] [-v]\n\nOptions:\n  -o, --output <output.docx>  Set the output path\n  -v, --verbose              Show a compilation progress bar\n  -h, --help                 Show this help\n  -V, --version              Show the version\n\nThe converter performs two passes and writes a .aux file beside the input.");
                 return Ok(());
             }
             "-V" | "--version" => {
@@ -62,14 +64,19 @@ fn run() -> Result<(), Box<dyn Error>> {
     let aux_path = input.with_extension("aux");
     std::env::set_current_dir(&job_dir)?;
 
-    progress(verbose, 1, "expanding and parsing source (first pass)");
+    let progress = Progress::new(verbose);
     let mut first_state = State::new();
+    first_state.progress = Some(progress.clone());
     first_state.jobname = input
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("doclatex")
         .to_string();
+    progress.begin_indeterminate("pass 1: expanding source", "tokens");
     let first_tokens = Expander::new(&mut first_state).expand_source(&source);
+    progress.finish();
+
+    progress.begin("pass 1: parsing document", first_tokens.len(), "tokens");
     let mut first_bib = BibState::new();
     let first = parse::parse_document(
         &mut first_state,
@@ -77,11 +84,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         &AuxData::default(),
         &mut first_bib,
     );
-    progress(
-        verbose,
-        2,
-        "resolving bibliography and writing auxiliary data",
-    );
+    progress.finish();
     AuxData::write(
         &aux_path,
         &first.doc.labels,
@@ -89,15 +92,32 @@ fn run() -> Result<(), Box<dyn Error>> {
         &first_bib.files,
         &first_bib.style_name(),
     );
+    first_bib.progress = Some(progress.clone());
+    progress.begin(
+        "pass 1: resolving bibliography",
+        first_bib.files.len(),
+        "files",
+    );
     first_bib.resolve(Path::new("."));
+    progress.finish();
 
-    progress(verbose, 3, "expanding and parsing source (second pass)");
     let aux = AuxData::read(&aux_path);
     let mut second_state = State::new();
+    second_state.progress = Some(progress.clone());
     second_state.jobname = first_state.jobname.clone();
+    progress.begin_indeterminate("pass 2: expanding source", "tokens");
     let second_tokens = Expander::new(&mut second_state).expand_source(&source);
+    progress.finish();
+
+    progress.begin("pass 2: parsing document", second_tokens.len(), "tokens");
     let mut second_bib = first_bib;
     let second = parse::parse_document(&mut second_state, second_tokens, &aux, &mut second_bib);
+    progress.finish();
+    progress.begin(
+        "pass 2: resolving bibliography",
+        second_bib.files.len(),
+        "files",
+    );
     second_bib.resolve(Path::new("."));
     AuxData::write(
         &aux_path,
@@ -106,10 +126,12 @@ fn run() -> Result<(), Box<dyn Error>> {
         &second_bib.files,
         &second_bib.style_name(),
     );
+    progress.finish();
 
-    progress(verbose, 4, "writing DOCX output");
-    docx::write_docx(&output, &second.doc)
+    progress.begin("writing DOCX document", second.doc.blocks.len(), "blocks");
+    docx::write_docx_with_progress(&output, &second.doc, Some(progress.clone()))
         .map_err(|e| format!("cannot write {}: {}", output.display(), e))?;
+    progress.finish();
     let mut warnings = second.doc.warnings.clone();
     warnings.retain(|w| !w.contains("undefined") || !w.contains("reference"));
     warnings.sort();
@@ -119,12 +141,6 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     eprintln!("wrote {}", output.display());
     Ok(())
-}
-
-fn progress(verbose: bool, step: u8, message: &str) {
-    if verbose {
-        eprintln!("doclatex: [{step}/4] {message}");
-    }
 }
 
 fn absolute_path(base: &Path, path: &Path) -> PathBuf {

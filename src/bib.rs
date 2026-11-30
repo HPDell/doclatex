@@ -3,6 +3,7 @@
 //! and author-year for natbib).
 
 use crate::model::{BibItem, Inline};
+use crate::progress::Progress;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -61,6 +62,7 @@ pub struct BibState {
     pub nocite_all: bool,
     pub entries: HashMap<String, BibEntry>,
     pub items: Vec<BibItemFull>,
+    pub progress: Option<Progress>,
 }
 
 impl BibState {
@@ -73,6 +75,7 @@ impl BibState {
             nocite_all: false,
             entries: HashMap::new(),
             items: vec![],
+            progress: None,
         }
     }
 
@@ -95,7 +98,10 @@ impl BibState {
     /// Parse .bib files and build bibliography items per the active style.
     pub fn resolve(&mut self, jobname_dir: &std::path::Path) {
         // Load entries from files (merge; later files override).
-        for f in &self.files {
+        for (index, f) in self.files.iter().enumerate() {
+            if let Some(progress) = &self.progress {
+                progress.update(index);
+            }
             let path = if std::path::Path::new(f).exists() {
                 std::path::PathBuf::from(f)
             } else {
@@ -115,6 +121,9 @@ impl BibState {
                 for e in parse_bib(&text) {
                     self.entries.insert(e.key.clone(), e);
                 }
+            }
+            if let Some(progress) = &self.progress {
+                progress.update(index + 1);
             }
         }
 
@@ -374,6 +383,7 @@ pub fn parse_bib(text: &str) -> Vec<BibEntry> {
         }
         let mut fields = HashMap::new();
         loop {
+            let field_start = pos;
             // skip whitespace
             while pos < chars.len() && chars[pos].is_whitespace() {
                 pos += 1;
@@ -386,7 +396,10 @@ pub fn parse_bib(text: &str) -> Vec<BibEntry> {
             }
             // read field name
             let mut fname = String::new();
-            while pos < chars.len() && (chars[pos].is_ascii_alphanumeric() || chars[pos] == '_') {
+            while pos < chars.len()
+                && (chars[pos].is_ascii_alphanumeric()
+                    || matches!(chars[pos], '-' | '_' | ':' | '+'))
+            {
                 fname.push(chars[pos]);
                 pos += 1;
             }
@@ -414,6 +427,9 @@ pub fn parse_bib(text: &str) -> Vec<BibEntry> {
                 break;
             } else if pos >= chars.len() {
                 break;
+            }
+            if pos == field_start {
+                pos += 1;
             }
         }
         entries.push(BibEntry {
@@ -1070,6 +1086,23 @@ mod tests {
         assert_eq!(e.fields["year"], "1984");
         let e2 = &entries[1];
         assert_eq!(e2.fields["howpublished"], "Journal of Physics Online");
+    }
+
+    #[test]
+    fn hyphenated_fields_and_invalid_tokens_cannot_stall_parser() {
+        let entries = parse_bib(
+            r#"@article{sample,
+               article-number = {104271},
+               unique-id = {WOS:000579860600013},
+               title = {A title}
+            }
+            @article{invalid, title = %invalid, author = {Alice A}}"#,
+        );
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].fields["article-number"], "104271");
+        assert_eq!(entries[0].fields["unique-id"], "WOS:000579860600013");
+        assert_eq!(entries[0].fields["title"], "A title");
+        assert_eq!(entries[1].fields["author"], "Alice A");
     }
 
     #[test]

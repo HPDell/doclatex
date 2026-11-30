@@ -58,6 +58,14 @@ struct Renderer {
 }
 
 pub fn write_docx(path: &Path, doc: &Document) -> Result<(), Box<dyn std::error::Error>> {
+    write_docx_with_progress(path, doc, None)
+}
+
+pub fn write_docx_with_progress(
+    path: &Path,
+    doc: &Document,
+    progress: Option<crate::progress::Progress>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut renderer = Renderer {
         xml: String::new(),
         relationships: Vec::new(),
@@ -73,7 +81,12 @@ pub fn write_docx(path: &Path, doc: &Document) -> Result<(), Box<dyn std::error:
         used_environments: vec![],
         last_was_paragraph: false,
     };
-    renderer.blocks(&doc.blocks, None);
+    for (index, block) in doc.blocks.iter().enumerate() {
+        renderer.block(block, None);
+        if let Some(progress) = &progress {
+            progress.update(index + 1);
+        }
+    }
     while renderer.next_source_footnote < renderer.footnote_sources.len() {
         let block = renderer.footnote_sources[renderer.next_source_footnote].clone();
         renderer.next_source_footnote += 1;
@@ -93,13 +106,22 @@ pub fn write_docx(path: &Path, doc: &Document) -> Result<(), Box<dyn std::error:
     let footnotes = renderer.footnotes_xml();
     let styles = styles(&renderer.used_environments);
     let images = renderer.images;
+    if let Some(progress) = &progress {
+        progress.finish();
+        progress.begin("writing DOCX package", 10 + images.len(), "parts");
+    }
 
     let file = File::create(path)?;
     let mut zip = ZipWriter::new(file);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let mut parts_written = 0;
     let mut part = |name: &str, data: &[u8]| -> Result<(), Box<dyn std::error::Error>> {
         zip.start_file(name, options)?;
         zip.write_all(data)?;
+        parts_written += 1;
+        if let Some(progress) = &progress {
+            progress.update(parts_written);
+        }
         Ok(())
     };
     part("[Content_Types].xml", content_types(&images).as_bytes())?;

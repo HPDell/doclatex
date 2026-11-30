@@ -7,6 +7,7 @@
 //! `\expandafter`, `\csname`, the `\if...` family, `\let`, `\futurelet` and
 //! LaTeX counters are all implemented.
 
+use crate::progress::Progress;
 use crate::token::*;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -154,6 +155,7 @@ pub struct State {
     pub crefnames: HashMap<String, (String, String)>,
     /// approximation of math mode nesting, for \ifmmode
     pub math_depth: usize,
+    pub progress: Option<Progress>,
 }
 
 impl State {
@@ -185,6 +187,7 @@ impl State {
             appendix: false,
             crefnames: HashMap::new(),
             math_depth: 0,
+            progress: None,
         };
         st.actives.insert(
             '~',
@@ -192,6 +195,12 @@ impl State {
         );
         install_kernel(&mut st);
         st
+    }
+
+    pub fn report_progress(&self, current: usize) {
+        if let Some(progress) = &self.progress {
+            progress.update(current);
+        }
     }
 
     pub fn warn(&mut self, msg: impl Into<String>) {
@@ -1115,6 +1124,8 @@ pub struct Expander<'a> {
     document_options: Vec<String>,
     pending_package_options: HashMap<String, Vec<String>>,
     pending_class_options: HashMap<String, Vec<String>>,
+    report_expansion: bool,
+    expanded_tokens: usize,
 }
 
 /// Drain input stack into a cursor (caller MUST restack the remainder).
@@ -1144,6 +1155,8 @@ impl<'a> Expander<'a> {
             document_options: vec![],
             pending_package_options: HashMap::new(),
             pending_class_options: HashMap::new(),
+            report_expansion: false,
+            expanded_tokens: 0,
         }
     }
 
@@ -1155,7 +1168,11 @@ impl<'a> Expander<'a> {
     /// Expand a whole document source (lazy line lexing with live catcodes).
     pub fn expand_source(&mut self, src: &str) -> Vec<Token> {
         let mut input = InputStack::with_source(src);
-        self.expand_loop(&mut input, ExpandMode::Normal)
+        let previous = self.report_expansion;
+        self.report_expansion = true;
+        let expanded = self.expand_loop(&mut input, ExpandMode::Normal);
+        self.report_expansion = previous;
+        expanded
     }
 
     /// Expand user macros throughout `toks`; native commands and their
@@ -1173,6 +1190,10 @@ impl<'a> Expander<'a> {
         let mut out: Vec<Token> = Vec::new();
         let mut inhibit_next = false;
         while let Some(t) = input.pop_tok(self.cats()) {
+            if self.report_expansion {
+                self.expanded_tokens += 1;
+                self.st.report_progress(self.expanded_tokens);
+            }
             match t.clone() {
                 Token::Char(c, cat) if cat == CatCode::Active => {
                     if inhibit_next {
