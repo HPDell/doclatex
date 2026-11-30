@@ -123,12 +123,22 @@ pub struct Caption {
     pub label: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellVerticalAlign {
+    Top,
+    Center,
+    Bottom,
+}
+
 #[derive(Clone, Debug)]
 pub struct TableCell {
     pub blocks: Vec<Block>,
     pub align: Align,
+    pub valign: CellVerticalAlign,
     pub colspan: usize,
     pub rowspan: usize,
+    pub vmerge_continue: bool,
+    pub shade: Option<String>,
     pub header: bool,
 }
 
@@ -137,6 +147,14 @@ pub enum RuleKind {
     None,
     Thin,
     Thick,
+    Size(u8),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ColumnRule {
+    pub kind: RuleKind,
+    pub start: usize,
+    pub end: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -144,12 +162,15 @@ pub struct TableRow {
     pub cells: Vec<TableCell>,
     pub rule_top: RuleKind,
     pub rule_bottom: RuleKind,
+    pub partial_top: Vec<ColumnRule>,
+    pub height_pt: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
 pub struct Table {
     pub rows: Vec<TableRow>,
     pub aligns: Vec<Align>,
+    pub column_widths: Vec<Option<f64>>,
     pub width_pt: Option<f64>,
     pub borders: bool,
     pub caption: Option<Caption>,

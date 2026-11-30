@@ -764,13 +764,6 @@ impl Renderer {
     }
 
     fn table(&mut self, table: &Table) {
-        self.xml.push_str(
-            "<w:tbl><w:tblPr><w:tblW w:w=\"0\" w:type=\"auto\"/><w:jc w:val=\"center\"/>",
-        );
-        if table.borders {
-            self.xml.push_str("<w:tblBorders><w:top w:val=\"single\" w:sz=\"4\"/><w:left w:val=\"single\" w:sz=\"4\"/><w:bottom w:val=\"single\" w:sz=\"4\"/><w:right w:val=\"single\" w:sz=\"4\"/><w:insideH w:val=\"single\" w:sz=\"4\"/><w:insideV w:val=\"single\" w:sz=\"4\"/></w:tblBorders>");
-        }
-        self.xml.push_str("</w:tblPr>");
         let columns = table
             .rows
             .iter()
@@ -778,25 +771,83 @@ impl Renderer {
             .max()
             .unwrap_or(table.aligns.len())
             .max(1);
-        self.xml.push_str("<w:tblGrid>");
-        for _ in 0..columns {
-            self.xml.push_str("<w:gridCol w:w=\"2400\"/>");
+        let grid_widths = table_grid_widths(table, columns);
+        self.xml.push_str("<w:tbl><w:tblPr>");
+        if let Some(width) = table.width_pt {
+            self.xml.push_str(&format!(
+                "<w:tblW w:w=\"{}\" w:type=\"dxa\"/><w:tblLayout w:type=\"fixed\"/>",
+                (width.max(1.0) * 20.0).round() as u32
+            ));
+        } else {
+            self.xml.push_str("<w:tblW w:w=\"0\" w:type=\"auto\"/>");
+        }
+        self.xml.push_str("<w:jc w:val=\"center\"/>");
+        if table.borders {
+            self.xml.push_str("<w:tblBorders><w:top w:val=\"single\" w:sz=\"4\"/><w:left w:val=\"single\" w:sz=\"4\"/><w:bottom w:val=\"single\" w:sz=\"4\"/><w:right w:val=\"single\" w:sz=\"4\"/><w:insideH w:val=\"single\" w:sz=\"4\"/><w:insideV w:val=\"single\" w:sz=\"4\"/></w:tblBorders>");
+        }
+        self.xml.push_str("</w:tblPr><w:tblGrid>");
+        for width in &grid_widths {
+            self.xml
+                .push_str(&format!("<w:gridCol w:w=\"{}\"/>", width));
         }
         self.xml.push_str("</w:tblGrid>");
         for row in &table.rows {
             self.xml.push_str("<w:tr>");
+            if let Some(height) = row.height_pt {
+                self.xml.push_str(&format!(
+                    "<w:trPr><w:trHeight w:val=\"{}\" w:hRule=\"atLeast\"/></w:trPr>",
+                    (height.max(1.0) * 20.0).round() as u32
+                ));
+            }
+            let mut column = 0usize;
             for cell in &row.cells {
                 self.xml.push_str("<w:tc><w:tcPr>");
+                let span = cell.colspan.max(1);
+                let cell_width: u32 = grid_widths
+                    .get(column..(column + span).min(grid_widths.len()))
+                    .unwrap_or(&[])
+                    .iter()
+                    .sum();
+                if cell_width > 0 {
+                    self.xml
+                        .push_str(&format!("<w:tcW w:w=\"{}\" w:type=\"dxa\"/>", cell_width));
+                }
                 if cell.colspan > 1 {
                     self.xml
                         .push_str(&format!("<w:gridSpan w:val=\"{}\"/>", cell.colspan));
                 }
                 if cell.rowspan > 1 {
                     self.xml.push_str("<w:vMerge w:val=\"restart\"/>");
+                } else if cell.vmerge_continue {
+                    self.xml.push_str("<w:vMerge/>");
                 }
+                let valign = match cell.valign {
+                    CellVerticalAlign::Top => "top",
+                    CellVerticalAlign::Center => "center",
+                    CellVerticalAlign::Bottom => "bottom",
+                };
+                self.xml
+                    .push_str(&format!("<w:vAlign w:val=\"{}\"/>", valign));
+                if let Some(shade) = &cell.shade {
+                    self.xml.push_str(&format!(
+                        "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{}\"/>",
+                        escape(shade)
+                    ));
+                }
+                let partial = row
+                    .partial_top
+                    .iter()
+                    .find(|rule| column >= rule.start && column < rule.end)
+                    .map(|rule| rule.kind)
+                    .unwrap_or(RuleKind::None);
+                let top = if row.partial_top.is_empty() {
+                    row.rule_top
+                } else {
+                    partial
+                };
                 self.xml.push_str(&format!(
                     "<w:tcBorders>{}{}</w:tcBorders></w:tcPr>",
-                    rule("top", row.rule_top),
+                    rule("top", top),
                     rule("bottom", row.rule_bottom)
                 ));
                 if cell.blocks.is_empty() {
@@ -808,6 +859,7 @@ impl Renderer {
                     self.table_depth -= 1;
                 }
                 self.xml.push_str("</w:tc>");
+                column += span;
             }
             self.xml.push_str("</w:tr>");
         }
@@ -1084,6 +1136,34 @@ fn alignment(align: Align) -> &'static str {
     }
 }
 
+fn table_grid_widths(table: &Table, columns: usize) -> Vec<u32> {
+    let mut widths: Vec<Option<u32>> = (0..columns)
+        .map(|index| {
+            table
+                .column_widths
+                .get(index)
+                .and_then(|width| *width)
+                .map(|width| (width.max(1.0) * 20.0).round() as u32)
+        })
+        .collect();
+    let automatic = widths.iter().filter(|width| width.is_none()).count();
+    if automatic > 0 {
+        let width = if let Some(total) = table.width_pt {
+            let total = (total.max(1.0) * 20.0).round() as u32;
+            let fixed: u32 = widths.iter().flatten().sum();
+            total.saturating_sub(fixed) / automatic as u32
+        } else {
+            2400
+        };
+        for column in &mut widths {
+            if column.is_none() {
+                *column = Some(width.max(1));
+            }
+        }
+    }
+    widths.into_iter().map(|width| width.unwrap_or(1)).collect()
+}
+
 fn rule(side: &str, kind: RuleKind) -> String {
     match kind {
         RuleKind::None => String::new(),
@@ -1094,6 +1174,10 @@ fn rule(side: &str, kind: RuleKind) -> String {
         RuleKind::Thick => format!(
             "<w:{} w:val=\"single\" w:sz=\"12\" w:color=\"000000\"/>",
             side
+        ),
+        RuleKind::Size(size) => format!(
+            "<w:{} w:val=\"single\" w:sz=\"{}\" w:color=\"000000\"/>",
+            side, size
         ),
     }
 }
@@ -1238,5 +1322,19 @@ mod tests {
         assert_eq!(caption_style("figure"), "Caption");
         assert_eq!(caption_style("table"), "TableCaption");
         assert!(styles(&[]).contains("<w:name w:val=\"表格题注\"/>"));
+    }
+
+    #[test]
+    fn table_widths_and_rule_sizes_use_word_units() {
+        let table = Table {
+            rows: vec![],
+            aligns: vec![Align::Left, Align::Left],
+            column_widths: vec![Some(40.0), None],
+            width_pt: Some(100.0),
+            borders: false,
+            caption: None,
+        };
+        assert_eq!(table_grid_widths(&table, 2), vec![800, 1200]);
+        assert!(rule("top", RuleKind::Size(6)).contains("w:sz=\"6\""));
     }
 }

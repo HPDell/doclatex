@@ -457,6 +457,13 @@ impl<'a> Parser<'a> {
     // Inline parsing
     // -----------------------------------------------------------------------
 
+    fn math_tokens(&self, mut tokens: Vec<Token>) -> Vec<Token> {
+        if self.math_bold {
+            tokens.insert(0, Token::cs("boldmath"));
+        }
+        tokens
+    }
+
     /// Parse inlines until a block boundary (\par, block-start token, \end).
     fn parse_inlines(&mut self, style: &mut Style) -> Vec<Inline> {
         self.parse_inlines_until(style, &|_| false)
@@ -503,10 +510,12 @@ impl<'a> Parser<'a> {
                     self.cur.pos += 1;
                     flush!();
                     let saved = style.clone();
+                    let saved_math_bold = self.math_bold;
                     let inner = self.parse_inlines_until(style, &|tk| tk.is_egroup());
                     if matches!(self.cur.peek(), Some(x) if x.is_egroup()) {
                         self.cur.pos += 1;
                     }
+                    self.math_bold = saved_math_bold;
                     *style = saved;
                     buf_style = style.clone();
                     out.push(Inline::Group(inner));
@@ -522,10 +531,19 @@ impl<'a> Parser<'a> {
                     // inline math
                     flush!();
                     let mut depth = 1;
+                    let mut group_depth = 0i32;
                     let mut mtoks = vec![];
                     while let Some(t2) = self.cur.next() {
                         match t2 {
-                            Token::Char('$', CatCode::MathShift) => {
+                            Token::Char('{', CatCode::BGroup) => {
+                                group_depth += 1;
+                                mtoks.push(t2);
+                            }
+                            Token::Char('}', CatCode::EGroup) => {
+                                group_depth -= 1;
+                                mtoks.push(t2);
+                            }
+                            Token::Char('$', CatCode::MathShift) if group_depth == 0 => {
                                 depth -= 1;
                                 if depth == 0 {
                                     break;
@@ -535,7 +553,7 @@ impl<'a> Parser<'a> {
                             other => mtoks.push(other),
                         }
                     }
-                    match math::parse_math(self.st, mtoks, false) {
+                    match math::parse_math(self.st, self.math_tokens(mtoks), false) {
                         Ok(omml) => out.push(Inline::Math {
                             omml,
                             display: false,
@@ -894,6 +912,14 @@ impl<'a> Parser<'a> {
                 *buf_style = style.clone();
             }
             "cal" => {}
+            "boldmath" => {
+                flush!();
+                self.math_bold = true;
+            }
+            "unboldmath" => {
+                flush!();
+                self.math_bold = false;
+            }
             "em" => {
                 flush!();
                 style.italic = !style.italic;
@@ -1058,7 +1084,7 @@ impl<'a> Parser<'a> {
             "ensuremath" => {
                 flush!();
                 let g = self.cur.read_group();
-                match math::parse_math(self.st, g, false) {
+                match math::parse_math(self.st, self.math_tokens(g), false) {
                     Ok(omml) => out.push(Inline::Math {
                         omml,
                         display: false,
@@ -1066,6 +1092,33 @@ impl<'a> Parser<'a> {
                     Err(e) => self.st.warn(e),
                 }
             }
+            "(" => {
+                flush!();
+                let mut group_depth = 0i32;
+                let mut tokens = vec![];
+                while let Some(token) = self.cur.next() {
+                    match token {
+                        Token::CtrlSeq(ref name) if name == ")" && group_depth == 0 => break,
+                        Token::Char('{', CatCode::BGroup) => {
+                            group_depth += 1;
+                            tokens.push(token);
+                        }
+                        Token::Char('}', CatCode::EGroup) => {
+                            group_depth -= 1;
+                            tokens.push(token);
+                        }
+                        other => tokens.push(other),
+                    }
+                }
+                match math::parse_math(self.st, self.math_tokens(tokens), false) {
+                    Ok(omml) => out.push(Inline::Math {
+                        omml,
+                        display: false,
+                    }),
+                    Err(e) => self.st.warn(e),
+                }
+            }
+            ")" => {}
             "footnote" => {
                 flush!();
                 let g = self.cur.read_group();
@@ -2015,7 +2068,7 @@ impl<'a> Parser<'a> {
         if let (Some(k), Some(n)) = (&label, &number) {
             self.register_math_label(k, n);
         }
-        match math::parse_math(self.st, clean, true) {
+        match math::parse_math(self.st, self.math_tokens(clean), true) {
             Ok(omml) => {
                 let anchor = label.as_ref().map(|k| bib::sanitize_anchor(k));
                 self.blocks.push(Block::DisplayMath {
@@ -2110,7 +2163,7 @@ impl<'a> Parser<'a> {
             omml.push_str("<m:eqArr><m:eqArrPr><m:maxDist m:val=\"0\"/></m:eqArrPr>");
             for (clean, _, _, _) in &row_info {
                 omml.push_str("<m:e>");
-                match math::parse_math_row(self.st, clean.clone(), true) {
+                match math::parse_math_row(self.st, self.math_tokens(clean.clone()), true) {
                     Ok(s) => omml.push_str(&s),
                     Err(e) => self.st.warn(e),
                 }
@@ -2129,7 +2182,7 @@ impl<'a> Parser<'a> {
                 if let (Some(k), Some(n)) = (&label, &number) {
                     self.register_math_label(k, n);
                 }
-                match math::parse_math(self.st, clean, true) {
+                match math::parse_math(self.st, self.math_tokens(clean), true) {
                     Ok(omml) => {
                         let anchor = label.as_ref().map(|k| bib::sanitize_anchor(k));
                         self.blocks.push(Block::DisplayMath {
@@ -2753,56 +2806,38 @@ impl<'a> Parser<'a> {
     // -----------------------------------------------------------------------
 
     fn parse_table(&mut self, env: &str) {
-        // optional width for tabular*
         let _ = self.cur.read_optional();
-        let spec_toks = self.cur.read_group();
-        let spec = detokenize(&spec_toks);
+        let table_width = if matches!(env, "tabularx" | "tabular*") {
+            let width = detokenize(&self.cur.read_group());
+            Some(parse_len_frac(&width, self.st.text_width_pt))
+        } else {
+            None
+        };
+        let spec = expand_column_spec(&detokenize(&self.cur.read_group()));
         let mut aligns: Vec<Align> = vec![];
         let mut widths: Vec<Option<f64>> = vec![];
+        let mut column_valigns: Vec<CellVerticalAlign> = vec![];
         let mut borders = false;
         {
             let mut chars = spec.chars().peekable();
             while let Some(c) = chars.next() {
                 match c {
-                    'l' => {
-                        aligns.push(Align::Left);
+                    'l' | 'c' | 'r' | 'X' => {
+                        aligns.push(match c {
+                            'l' | 'X' => Align::Left,
+                            'c' => Align::Center,
+                            _ => Align::Right,
+                        });
                         widths.push(None);
-                    }
-                    'c' => {
-                        aligns.push(Align::Center);
-                        widths.push(None);
-                    }
-                    'r' => {
-                        aligns.push(Align::Right);
-                        widths.push(None);
+                        column_valigns.push(CellVerticalAlign::Center);
                     }
                     'p' | 'm' | 'b' => {
-                        // p{width}
                         while matches!(chars.peek(), Some(' ')) {
                             chars.next();
                         }
-                        if chars.peek() == Some(&'{') {
+                        let width = if chars.peek() == Some(&'{') {
                             chars.next();
                             let mut w = String::new();
-                            for d in chars.by_ref() {
-                                if d == '}' {
-                                    break;
-                                }
-                                w.push(d);
-                            }
-                            aligns.push(Align::Left);
-                            let mut cc = Cursor::new(lex(&w, &self.st.catcodes));
-                            widths.push(Some(scan_dimen(self.st, &mut cc)));
-                        }
-                    }
-                    '|' => borders = true,
-                    '>' | '<' | '@' => {
-                        // skip {...}
-                        while matches!(chars.peek(), Some(' ')) {
-                            chars.next();
-                        }
-                        if chars.peek() == Some(&'{') {
-                            chars.next();
                             let mut depth = 1;
                             for d in chars.by_ref() {
                                 if d == '{' {
@@ -2813,22 +2848,22 @@ impl<'a> Parser<'a> {
                                         break;
                                     }
                                 }
+                                w.push(d);
                             }
-                        }
+                            Some(parse_len_frac(&w, self.st.text_width_pt))
+                        } else {
+                            None
+                        };
+                        aligns.push(Align::Left);
+                        widths.push(width);
+                        column_valigns.push(match c {
+                            'p' => CellVerticalAlign::Top,
+                            'm' => CellVerticalAlign::Center,
+                            _ => CellVerticalAlign::Bottom,
+                        });
                     }
-                    '*' => {
-                        // *{n}{spec} — naive: skip
-                        while matches!(chars.peek(), Some(' ')) {
-                            chars.next();
-                        }
-                        if chars.peek() == Some(&'{') {
-                            chars.next();
-                            for d in chars.by_ref() {
-                                if d == '}' {
-                                    break;
-                                }
-                            }
-                        }
+                    '|' => borders = true,
+                    '>' | '<' | '@' | '!' => {
                         while matches!(chars.peek(), Some(' ')) {
                             chars.next();
                         }
@@ -2855,15 +2890,20 @@ impl<'a> Parser<'a> {
 
         let mut rows: Vec<TableRow> = vec![];
         let mut pending_top: RuleKind = RuleKind::None;
+        let mut pending_partial: Vec<ColumnRule> = vec![];
         let mut cur_cells: Vec<TableCell> = vec![];
         let mut cur_align_idx = 0usize;
         let mut row_rule_bottom: RuleKind = RuleKind::None;
+        let mut current_row_height: Option<f64> = None;
+        let mut current_row_color: Option<String> = None;
 
         let mut cell_toks: Vec<Token> = vec![];
         let mut cell_depth = 0i32;
         let mut cell_colspan = 1usize;
         let mut cell_rowspan = 1usize;
         let mut cell_align_override: Option<Align> = None;
+        let mut cell_valign_override: Option<CellVerticalAlign> = None;
+        let mut cell_shade: Option<String> = None;
 
         macro_rules! finish_cell {
             () => {{
@@ -2871,12 +2911,14 @@ impl<'a> Parser<'a> {
                     .take()
                     .unwrap_or_else(|| aligns.get(cur_align_idx).copied().unwrap_or(Align::Left));
                 let inlines = {
+                    let saved_math_bold = self.math_bold;
                     let saved = std::mem::replace(
                         &mut self.cur,
                         Cursor::new(std::mem::take(&mut cell_toks)),
                     );
                     let v = self.parse_inlines(&mut Style::default());
                     self.cur = saved;
+                    self.math_bold = saved_math_bold;
                     v
                 };
                 cur_cells.push(TableCell {
@@ -2886,25 +2928,39 @@ impl<'a> Parser<'a> {
                         indent: false,
                     }],
                     align,
+                    valign: cell_valign_override.take().unwrap_or_else(|| {
+                        column_valigns
+                            .get(cur_align_idx)
+                            .copied()
+                            .unwrap_or(CellVerticalAlign::Center)
+                    }),
                     colspan: cell_colspan,
                     rowspan: cell_rowspan,
+                    vmerge_continue: false,
+                    shade: cell_shade.take().or_else(|| current_row_color.clone()),
                     header: false,
                 });
+                cur_align_idx += cell_colspan;
                 cell_colspan = 1;
                 cell_rowspan = 1;
-                cur_align_idx += 1;
             }};
         }
         macro_rules! finish_row {
             () => {{
                 if !cur_cells.is_empty() {
                     // pad with empty cells
-                    while cur_cells.len() < ncol {
+                    while cur_align_idx < ncol {
                         cur_cells.push(TableCell {
                             blocks: vec![],
-                            align: Align::Left,
+                            align: aligns.get(cur_align_idx).copied().unwrap_or(Align::Left),
+                            valign: column_valigns
+                                .get(cur_align_idx)
+                                .copied()
+                                .unwrap_or(CellVerticalAlign::Center),
                             colspan: 1,
                             rowspan: 1,
+                            vmerge_continue: false,
+                            shade: current_row_color.clone(),
                             header: false,
                         });
                         cur_align_idx += 1;
@@ -2913,7 +2969,10 @@ impl<'a> Parser<'a> {
                         cells: std::mem::take(&mut cur_cells),
                         rule_top: std::mem::replace(&mut pending_top, RuleKind::None),
                         rule_bottom: std::mem::replace(&mut row_rule_bottom, RuleKind::None),
+                        partial_top: std::mem::take(&mut pending_partial),
+                        height_pt: current_row_height.take(),
                     });
+                    current_row_color = None;
                     cur_align_idx = 0;
                 } else if pending_top != RuleKind::None {
                     // rule with no row yet: attach to next row (keep pending)
@@ -2940,6 +2999,15 @@ impl<'a> Parser<'a> {
                         && cell_depth == 0 =>
                 {
                     finish_cell!();
+                    if let Some(spacing) = self.cur.read_optional() {
+                        let value = detokenize(&spacing);
+                        let points = parse_len_frac(&value, self.st.text_width_pt);
+                        if points > 0.0 {
+                            current_row_height = Some(
+                                current_row_height.map_or(points, |height| height.max(points)),
+                            );
+                        }
+                    }
                     finish_row!();
                 }
                 Token::Char('&', CatCode::Alignment) if cell_depth == 0 => {
@@ -2966,18 +3034,57 @@ impl<'a> Parser<'a> {
                     if (n == "toprule" || n == "midrule" || n == "bottomrule")
                         && cell_depth == 0 =>
                 {
+                    let kind = self
+                        .cur
+                        .read_optional()
+                        .map(|width| table_rule_kind(&detokenize(&width)))
+                        .unwrap_or(RuleKind::Thick);
                     if cur_cells.is_empty() {
-                        pending_top = RuleKind::Thick;
+                        pending_top = kind;
                     } else {
-                        row_rule_bottom = RuleKind::Thick;
+                        row_rule_bottom = kind;
+                    }
+                }
+                Token::CtrlSeq(n) if n == "specialrule" && cell_depth == 0 => {
+                    let width = detokenize(&self.cur.read_group());
+                    let _ = self.cur.read_group();
+                    let _ = self.cur.read_group();
+                    let kind = table_rule_kind(&width);
+                    if cur_cells.is_empty() {
+                        pending_top = kind;
+                    } else {
+                        row_rule_bottom = kind;
                     }
                 }
                 Token::CtrlSeq(n) if n == "cmidrule" && cell_depth == 0 => {
                     let _ = self.cur.read_optional();
-                    let _ = self.cur.read_group();
+                    self.cur.skip_spaces();
+                    if matches!(self.cur.peek(), Some(Token::Char('(', _))) {
+                        self.cur.pos += 1;
+                        while let Some(token) = self.cur.next() {
+                            if matches!(token, Token::Char(')', _)) {
+                                break;
+                            }
+                        }
+                    }
+                    let range = detokenize(&self.cur.read_group());
+                    if let Some((start, end)) = table_rule_range(&range, ncol) {
+                        pending_partial.push(ColumnRule {
+                            kind: RuleKind::Thick,
+                            start,
+                            end,
+                        });
+                    }
                 }
                 Token::CtrlSeq(n) if n == "cline" && cell_depth == 0 => {
-                    let _ = self.cur.read_group();
+                    let range = detokenize(&self.cur.read_group());
+                    if let Some((start, end)) = table_rule_range(&range, ncol) {
+                        pending_partial.push(ColumnRule {
+                            kind: RuleKind::Thin,
+                            start,
+                            end,
+                        });
+                    }
                 }
                 Token::CtrlSeq(n) if n == "multicolumn" && cell_depth == 0 => {
                     let num = detokenize(&self.cur.read_group());
@@ -2995,9 +3102,83 @@ impl<'a> Parser<'a> {
                 Token::CtrlSeq(n) if n == "multirow" && cell_depth == 0 => {
                     let num = detokenize(&self.cur.read_group());
                     cell_rowspan = num.trim().parse().unwrap_or(1);
+                    let _ = self.cur.read_optional();
                     let _ = self.cur.read_group(); // width
+                    let _ = self.cur.read_optional();
                     let g = self.cur.read_group();
                     cell_toks.extend(g);
+                }
+                Token::CtrlSeq(n) if n == "makecell" && cell_depth == 0 => {
+                    let options = self.cur.read_optional().map(|v| detokenize(&v));
+                    cell_align_override = options.as_ref().and_then(|value| {
+                        value.chars().find_map(|c| match c {
+                            'l' => Some(Align::Left),
+                            'c' => Some(Align::Center),
+                            'r' => Some(Align::Right),
+                            _ => None,
+                        })
+                    });
+                    if options.is_none() {
+                        cell_align_override = Some(Align::Center);
+                    }
+                    cell_valign_override = options.and_then(|value| {
+                        value.chars().find_map(|c| match c {
+                            't' => Some(CellVerticalAlign::Top),
+                            'm' => Some(CellVerticalAlign::Center),
+                            'b' => Some(CellVerticalAlign::Bottom),
+                            _ => None,
+                        })
+                    });
+                    cell_toks.extend(self.cur.read_group());
+                }
+                Token::CtrlSeq(n) if n == "cellcolor" && cell_depth == 0 => {
+                    let model = self.cur.read_optional().map(|v| detokenize(&v));
+                    let color = detokenize(&self.cur.read_group());
+                    cell_shade = Some(table_color(model.as_deref(), &color));
+                }
+                Token::CtrlSeq(n) if n == "rowcolor" && cell_depth == 0 => {
+                    let model = self.cur.read_optional().map(|v| detokenize(&v));
+                    let color = detokenize(&self.cur.read_group());
+                    current_row_color = Some(table_color(model.as_deref(), &color));
+                }
+                Token::CtrlSeq(n) if n == "rule" && cell_depth == 0 => {
+                    let _ = self.cur.read_optional();
+                    let _ = self.cur.read_group();
+                    let height = detokenize(&self.cur.read_group());
+                    let points = parse_len_frac(&height, self.st.text_width_pt);
+                    if points > 0.0 {
+                        current_row_height =
+                            Some(current_row_height.map_or(points, |current| current.max(points)));
+                    }
+                }
+                Token::CtrlSeq(n) if n == "vspace" && cell_depth == 0 => {
+                    if matches!(self.cur.peek(), Some(Token::Char('*', _))) {
+                        self.cur.pos += 1;
+                    }
+                    let height = detokenize(&self.cur.read_group());
+                    let points = parse_len_frac(&height, self.st.text_width_pt);
+                    if points > 0.0 {
+                        current_row_height =
+                            Some(current_row_height.map_or(points, |current| current.max(points)));
+                    }
+                }
+                Token::CtrlSeq(n) if n == "setlength" && cell_depth == 0 => {
+                    let target = detokenize(&self.cur.read_group());
+                    let value = detokenize(&self.cur.read_group());
+                    if target.trim() == "\\extrarowheight" {
+                        let points = parse_len_frac(&value, self.st.text_width_pt);
+                        if points > 0.0 {
+                            current_row_height = Some(points);
+                        }
+                    }
+                }
+                Token::CtrlSeq(n)
+                    if matches!(
+                        n.as_str(),
+                        "arraybackslash" | "ignorespaces" | "leavevmode" | "relax"
+                    ) && cell_depth == 0 => {}
+                Token::CtrlSeq(n) if n == "noalign" && cell_depth == 0 => {
+                    let _ = self.cur.read_group();
                 }
                 Token::CtrlSeq(n) if n == "par" => {
                     cell_toks.push(Token::Space);
@@ -3018,15 +3199,18 @@ impl<'a> Parser<'a> {
         let mut table = Table {
             rows,
             aligns: aligns.clone(),
-            width_pt: None,
+            column_widths: widths.clone(),
+            width_pt: table_width.or_else(|| {
+                if widths.iter().any(|w| w.is_some()) {
+                    Some(widths.iter().flatten().sum())
+                } else {
+                    None
+                }
+            }),
             borders,
             caption,
         };
-        // column widths
-        if widths.iter().any(|w| w.is_some()) {
-            table.width_pt = Some(widths.iter().flatten().sum());
-        }
-        let _ = ncol;
+        apply_vertical_merges(&mut table.rows, ncol);
         self.blocks.push(Block::TableBlock(table));
     }
 }
@@ -3034,6 +3218,139 @@ impl<'a> Parser<'a> {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+fn expand_column_spec(spec: &str) -> String {
+    fn braced(chars: &[char], index: &mut usize) -> String {
+        while matches!(chars.get(*index), Some(c) if c.is_whitespace()) {
+            *index += 1;
+        }
+        if chars.get(*index) != Some(&'{') {
+            return String::new();
+        }
+        *index += 1;
+        let mut depth = 1;
+        let mut out = String::new();
+        while let Some(c) = chars.get(*index).copied() {
+            *index += 1;
+            if c == '{' {
+                depth += 1;
+            } else if c == '}' {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            out.push(c);
+        }
+        out
+    }
+
+    let chars: Vec<char> = spec.chars().collect();
+    let mut index = 0;
+    let mut out = String::new();
+    while let Some(c) = chars.get(index).copied() {
+        index += 1;
+        if c == '*' {
+            let count = braced(&chars, &mut index)
+                .trim()
+                .parse::<usize>()
+                .unwrap_or(0)
+                .min(256);
+            let body = expand_column_spec(&braced(&chars, &mut index));
+            for _ in 0..count {
+                out.push_str(&body);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn table_rule_kind(width: &str) -> RuleKind {
+    let points = parse_len_frac(width, 0.0);
+    if points <= 0.0 {
+        RuleKind::None
+    } else {
+        RuleKind::Size((points * 8.0).round().clamp(1.0, 96.0) as u8)
+    }
+}
+
+fn table_rule_range(range: &str, columns: usize) -> Option<(usize, usize)> {
+    let range = range.trim();
+    let (start, end) = range
+        .split_once('-')
+        .map(|(a, b)| (a, b))
+        .unwrap_or((range, range));
+    let start = start.trim().parse::<usize>().ok()?.saturating_sub(1);
+    let end = end.trim().parse::<usize>().ok()?.min(columns);
+    (start < end).then_some((start, end))
+}
+
+fn table_color(model: Option<&str>, color: &str) -> String {
+    let color = color.trim();
+    match model.map(str::trim) {
+        Some("HTML" | "html")
+            if color.len() == 6 && color.chars().all(|c| c.is_ascii_hexdigit()) =>
+        {
+            color.to_uppercase()
+        }
+        Some("RGB") => {
+            let values: Vec<u8> = color
+                .split(',')
+                .filter_map(|value| value.trim().parse::<u8>().ok())
+                .collect();
+            if values.len() == 3 {
+                format!("{:02X}{:02X}{:02X}", values[0], values[1], values[2])
+            } else {
+                color_to_rgb(color)
+            }
+        }
+        Some("rgb") => {
+            let values: Vec<f64> = color
+                .split(',')
+                .filter_map(|value| value.trim().parse::<f64>().ok())
+                .collect();
+            if values.len() == 3 {
+                format!(
+                    "{:02X}{:02X}{:02X}",
+                    (values[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (values[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (values[2].clamp(0.0, 1.0) * 255.0).round() as u8
+                )
+            } else {
+                color_to_rgb(color)
+            }
+        }
+        _ => color_to_rgb(color),
+    }
+}
+
+fn apply_vertical_merges(rows: &mut [TableRow], columns: usize) {
+    let mut active = vec![0usize; columns];
+    for row in rows {
+        let mut column = 0usize;
+        for cell in &mut row.cells {
+            if column >= columns {
+                break;
+            }
+            let span = cell.colspan.max(1).min(columns - column);
+            let empty = cell.blocks.iter().all(|block| {
+                matches!(block, Block::Para { inlines, .. } if !has_visible_content(inlines))
+            });
+            if cell.rowspan == 1 && empty && active[column] > 0 {
+                cell.vmerge_continue = true;
+                for remaining in &mut active[column..column + span] {
+                    *remaining = remaining.saturating_sub(1);
+                }
+            } else {
+                let remaining = cell.rowspan.saturating_sub(1);
+                active[column..column + span].fill(remaining);
+            }
+            column += span;
+        }
+    }
+}
 
 fn wrap_style(style: &Style, inline: Inline) -> Inline {
     let mut cur = inline;
@@ -3488,6 +3805,185 @@ fn substitute_args(toks: &mut Vec<Token>, args: &[Vec<Token>]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parenthesized_inline_math_is_not_emitted_as_text() {
+        let mut st = State::new();
+        let tokens = lex(
+            r"\begin{document}Before \(\Gamma:f_Y(y\mid X)\) after.\end{document}",
+            &default_catcodes(),
+        );
+        let result = parse_document(&mut st, tokens, &AuxData::default(), &mut BibState::new());
+        let inlines = result
+            .doc
+            .blocks
+            .iter()
+            .find_map(|block| match block {
+                Block::Para { inlines, .. } => Some(inlines),
+                _ => None,
+            })
+            .unwrap();
+        let text = inlines_to_text(inlines);
+        assert!(
+            text.contains("Before") && text.contains("after."),
+            "{}",
+            text
+        );
+        assert!(
+            !text.contains("\\mid") && !text.contains("\\Gamma"),
+            "{}",
+            text
+        );
+        let omml = inlines
+            .iter()
+            .find_map(|inline| match inline {
+                Inline::Math { omml, .. } => Some(omml),
+                _ => None,
+            })
+            .unwrap();
+        assert!(omml.contains("Γ") && omml.contains("∣"), "{}", omml);
+        assert!(!omml.contains("Gamma") && !omml.contains("mid"), "{}", omml);
+    }
+
+    #[test]
+    fn mathchoice_branches_do_not_break_inline_math_delimiters() {
+        let mut st = State::new();
+        let source = lex(
+            r"\def\bm#1{\mathchoice{\mbox{\boldmath$\displaystyle#1$}}{\mbox{\boldmath$#1$}}{\mbox{\boldmath$\scriptstyle#1$}}{\mbox{\boldmath$\scriptscriptstyle#1$}}}\newcommand{\vu}{\bm{u}}\begin{document}At $\vu_i$ here.\end{document}",
+            &default_catcodes(),
+        );
+        let expanded = Expander::new(&mut st).expand_all(source);
+        let result = parse_document(&mut st, expanded, &AuxData::default(), &mut BibState::new());
+        let inlines = result
+            .doc
+            .blocks
+            .iter()
+            .find_map(|block| match block {
+                Block::Para { inlines, .. } => Some(inlines),
+                _ => None,
+            })
+            .unwrap();
+        assert!(!inlines_to_text(inlines).contains("displaystyle"));
+        assert!(!inlines_to_text(inlines).contains("scriptstyle"));
+        let maths: Vec<_> = inlines
+            .iter()
+            .filter_map(|inline| match inline {
+                Inline::Math { omml, .. } => Some(omml),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(maths.len(), 1, "{:?}", inlines);
+        assert!(maths[0].contains("<m:sSub>"), "{}", maths[0]);
+        assert!(maths[0].contains("<w:b/>"), "{}", maths[0]);
+        assert!(maths[0].contains(">u<"), "{}", maths[0]);
+    }
+
+    #[test]
+    fn tabularx_controls_become_table_formatting() {
+        let mut st = State::new();
+        let tokens = lex(
+            r"\begin{document}\begin{tabularx}{\textwidth}{lXr}\toprule A & \makecell[l]{B\\C} & D\\[4pt]\cmidrule(lr){2-3}\multirow{2}{*}{E} & \cellcolor[HTML]{FF0000}F & G\\ & H & I\\\bottomrule\end{tabularx}\end{document}",
+            &default_catcodes(),
+        );
+        let result = parse_document(&mut st, tokens, &AuxData::default(), &mut BibState::new());
+        let table = result
+            .doc
+            .blocks
+            .iter()
+            .find_map(|block| match block {
+                Block::TableBlock(table) => Some(table),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(table.aligns, vec![Align::Left, Align::Left, Align::Right]);
+        assert_eq!(table.rows.len(), 3);
+        assert!(
+            (table.rows[0].height_pt.unwrap_or_default() - 4.0).abs() < 0.02,
+            "height={:?}",
+            table.rows[0].height_pt
+        );
+        assert_eq!(table.rows[1].partial_top.len(), 1);
+        assert_eq!(table.rows[1].partial_top[0].start, 1);
+        assert_eq!(table.rows[1].partial_top[0].end, 3);
+        assert_eq!(table.rows[1].cells[1].shade.as_deref(), Some("FF0000"));
+        assert!(table.rows[2].cells[0].vmerge_continue);
+        let text = table
+            .rows
+            .iter()
+            .flat_map(|row| &row.cells)
+            .flat_map(|cell| &cell.blocks)
+            .filter_map(|block| match block {
+                Block::Para { inlines, .. } => Some(inlines_to_text(inlines)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            text.contains("A") && text.contains("B C") && text.contains("I"),
+            "{}",
+            text
+        );
+        for command in [
+            "textwidth",
+            "makecell",
+            "multirow",
+            "cmidrule",
+            "cellcolor",
+            "toprule",
+        ] {
+            assert!(!text.contains(command), "{} in {}", command, text);
+        }
+    }
+
+    #[test]
+    fn multicolumn_padding_preserves_logical_column_count() {
+        let mut st = State::new();
+        let tokens = lex(
+            r"\begin{document}\begin{tabular}{cccc}\multicolumn{2}{c}{A}&B&C\\D&E&F&G\end{tabular}\end{document}",
+            &default_catcodes(),
+        );
+        let result = parse_document(&mut st, tokens, &AuxData::default(), &mut BibState::new());
+        let table = result
+            .doc
+            .blocks
+            .iter()
+            .find_map(|block| match block {
+                Block::TableBlock(table) => Some(table),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(table.rows[0].cells.len(), 3);
+        assert_eq!(table.rows[1].cells.len(), 4);
+        assert!(table.rows.iter().all(|row| row
+            .cells
+            .iter()
+            .map(|cell| cell.colspan)
+            .sum::<usize>()
+            == 4));
+    }
+
+    #[test]
+    fn repeated_and_paragraph_column_specs_have_real_widths() {
+        let mut st = State::new();
+        let tokens = lex(
+            r"\begin{document}\begin{tabular}{*{3}{c}p{2cm}}A&B&C&D\end{tabular}\end{document}",
+            &default_catcodes(),
+        );
+        let result = parse_document(&mut st, tokens, &AuxData::default(), &mut BibState::new());
+        let table = result
+            .doc
+            .blocks
+            .iter()
+            .find_map(|block| match block {
+                Block::TableBlock(table) => Some(table),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(table.aligns.len(), 4);
+        assert!(table.column_widths[0].is_none());
+        assert!((table.column_widths[3].unwrap() - 56.6929).abs() < 0.01);
+        assert_eq!(table.rows[0].cells[3].valign, CellVerticalAlign::Top);
+    }
 
     #[test]
     fn trailing_hline_does_not_create_empty_table_row() {

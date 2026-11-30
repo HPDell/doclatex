@@ -84,6 +84,11 @@ enum Node {
     },
     Phantom(Vec<Node>),
     BorderBox(Vec<Node>),
+    Limit {
+        upper: bool,
+        base: Vec<Node>,
+        limit: Vec<Node>,
+    },
     Empty,
 }
 
@@ -184,6 +189,12 @@ fn symbol(name: &str) -> Option<&'static str> {
         "aleph" => "ℵ",
         "wp" => "℘",
         "mho" => "℧",
+        "hslash" => "ℏ",
+        "beth" => "ℶ",
+        "gimel" => "ℷ",
+        "daleth" => "ℸ",
+        "digamma" => "ϝ",
+        "varkappa" => "ϰ",
         "emptyset" => "∅",
         "varnothing" => "∅",
         "neg" => "¬",
@@ -222,14 +233,24 @@ fn symbol(name: &str) -> Option<&'static str> {
         "le" => "≤",
         "geq" => "≥",
         "ge" => "≥",
-        "leqslant" => "≤slant;",
-        "geqslant" => "≥slant;",
+        "leqslant" => "⩽",
+        "geqslant" => "⩾",
         "neq" => "≠",
         "ne" => "≠",
         "lll" => "⋘",
         "ggg" => "⋙",
         "lesssim" => "≲",
         "gtrsim" => "≳",
+        "lessapprox" => "⪅",
+        "gtrapprox" => "⪆",
+        "precsim" => "≾",
+        "succsim" => "≿",
+        "triangleq" => "≜",
+        "circledcirc" => "⊚",
+        "circledast" => "⊛",
+        "boxplus" => "⊞",
+        "boxminus" => "⊟",
+        "boxtimes" => "⊠",
         "lessgtr" => "≶",
         "gtrless" => "≷",
         "in" => "∈",
@@ -448,12 +469,12 @@ fn function(name: &str) -> Option<(&'static str, bool)> {
         "max" => ("max", true),
         "min" => ("min", true),
         "arg" => ("arg", false),
-        "det" => ("det", false),
+        "det" => ("det", true),
         "dim" => ("dim", false),
         "ker" => ("ker", false),
-        "gcd" => ("gcd", false),
+        "gcd" => ("gcd", true),
         "deg" => ("deg", false),
-        "Pr" => ("Pr", false),
+        "Pr" => ("Pr", true),
         "hom" => ("hom", false),
         "injlim" => ("inj lim", true),
         "projlim" => ("proj lim", true),
@@ -626,27 +647,53 @@ pub struct MathParser<'a> {
     toks: Vec<Token>,
     pos: usize,
     display: bool,
+    style: MathStyle,
+    bold: bool,
+    preserve_spaces: bool,
 }
 
-pub fn parse_math(st: &mut State, toks: Vec<Token>, display: bool) -> Result<String, String> {
-    let mut p = MathParser {
+#[derive(Clone, Copy)]
+enum MathStyle {
+    Display,
+    Text,
+    Script,
+    ScriptScript,
+}
+
+impl MathStyle {
+    fn script(self) -> MathStyle {
+        match self {
+            MathStyle::Display | MathStyle::Text => MathStyle::Script,
+            MathStyle::Script | MathStyle::ScriptScript => MathStyle::ScriptScript,
+        }
+    }
+}
+
+fn math_parser(st: &mut State, toks: Vec<Token>, display: bool) -> MathParser<'_> {
+    MathParser {
         st,
         toks,
         pos: 0,
         display,
-    };
+        style: if display {
+            MathStyle::Display
+        } else {
+            MathStyle::Text
+        },
+        bold: false,
+        preserve_spaces: false,
+    }
+}
+
+pub fn parse_math(st: &mut State, toks: Vec<Token>, display: bool) -> Result<String, String> {
+    let mut p = math_parser(st, toks, display);
     let nodes = p.parse_seq(&|_| false);
     Ok(emit_omath(&nodes))
 }
 
 /// Parse a single math row, returning OMML for the row's contents.
 pub fn parse_math_row(st: &mut State, toks: Vec<Token>, display: bool) -> Result<String, String> {
-    let mut p = MathParser {
-        st,
-        toks,
-        pos: 0,
-        display,
-    };
+    let mut p = math_parser(st, toks, display);
     let nodes = p.parse_seq(&|_| false);
     Ok(emit_eqarr_row(&nodes))
 }
@@ -677,10 +724,20 @@ impl<'a> MathParser<'a> {
             match t {
                 Token::Space => {
                     self.pos += 1;
+                    if self.preserve_spaces {
+                        nodes.push(Node::Space(" ".into()));
+                    }
+                }
+                Token::Char('$', CatCode::MathShift) => {
+                    self.pos += 1;
                 }
                 Token::Char('{', CatCode::BGroup) => {
                     self.pos += 1;
+                    let saved_style = self.style;
+                    let saved_bold = self.bold;
                     let inner = self.parse_seq(&|tk| tk.is_egroup());
+                    self.style = saved_style;
+                    self.bold = saved_bold;
                     // consume egroup
                     if matches!(self.peek(), Some(x) if x.is_egroup()) {
                         self.pos += 1;
@@ -715,7 +772,7 @@ impl<'a> MathParser<'a> {
                     self.pos += 1;
                     let nucleus = Node::Run {
                         text: c.to_string(),
-                        bold: false,
+                        bold: self.bold,
                         nor: false,
                     };
                     nodes.push(self.maybe_scripts(nucleus));
@@ -736,11 +793,12 @@ impl<'a> MathParser<'a> {
 
     /// Parse the argument of a script: single token or braced group.
     fn parse_script_arg(&mut self) -> Vec<Node> {
-        // skip spaces
         while matches!(self.peek(), Some(Token::Space)) {
             self.pos += 1;
         }
-        match self.peek().cloned() {
+        let saved_style = self.style;
+        self.style = self.style.script();
+        let nodes = match self.peek().cloned() {
             Some(t) if t.is_bgroup() => {
                 self.pos += 1;
                 let inner = self.parse_seq(&|tk| tk.is_egroup());
@@ -749,12 +807,11 @@ impl<'a> MathParser<'a> {
                 }
                 inner
             }
-            Some(Token::CtrlSeq(_)) | Some(Token::Char(_, _)) => {
-                // Parse one nucleus recursively, then attach following scripts.
-                self.parse_single_nucleus()
-            }
+            Some(Token::CtrlSeq(_)) | Some(Token::Char(_, _)) => self.parse_single_nucleus(),
             _ => vec![],
-        }
+        };
+        self.style = saved_style;
+        nodes
     }
 
     fn parse_single_nucleus(&mut self) -> Vec<Node> {
@@ -781,7 +838,7 @@ impl<'a> MathParser<'a> {
                 self.pos += 1;
                 nodes.push(Node::Run {
                     text: c.to_string(),
-                    bold: false,
+                    bold: self.bold,
                     nor: false,
                 });
                 nodes
@@ -842,6 +899,35 @@ impl<'a> MathParser<'a> {
             },
             (b, _) => b,
         }
+    }
+
+    fn parse_styled_group(
+        &mut self,
+        bold: Option<bool>,
+        nor: Option<bool>,
+        preserve_spaces: bool,
+    ) -> Vec<Node> {
+        let saved_spaces = self.preserve_spaces;
+        self.preserve_spaces = preserve_spaces;
+        let mut nodes = self.parse_group_nodes();
+        self.preserve_spaces = saved_spaces;
+        visit_runs(&mut nodes, &mut |_, run_bold, run_nor| {
+            if let Some(value) = bold {
+                *run_bold = value;
+            }
+            if let Some(value) = nor {
+                *run_nor = value;
+            }
+        });
+        coalesce_runs(nodes)
+    }
+
+    fn splice_tokens(&mut self, tokens: Vec<Token>) {
+        let mut new_toks = Vec::with_capacity(self.toks.len() + tokens.len());
+        new_toks.extend(self.toks[..self.pos].iter().cloned());
+        new_toks.extend(tokens);
+        new_toks.extend(self.toks[self.pos..].iter().cloned());
+        self.toks = new_toks;
     }
 
     fn parse_command(&mut self, name: &str, nodes: &mut Vec<Node>) {
@@ -952,78 +1038,94 @@ impl<'a> MathParser<'a> {
                 let e = self.parse_group_nodes();
                 nodes.push(Node::Phantom(e));
             }
-            "text" | "mathrm" | "operatorname" | "mathop" | "operatorname*" => {
-                let toks = self.parse_raw_group();
-                let s = crate::engine::detokenize(&toks);
-                let s = s.trim().to_string();
-                nodes.push(Node::Run {
-                    text: s,
-                    bold: false,
-                    nor: true,
-                });
+            "text" | "mbox" | "hbox" => {
+                nodes.extend(self.parse_styled_group(None, Some(true), true));
             }
-            "mathbf" | "boldsymbol" | "pmb" => {
-                let toks = self.parse_raw_group();
-                let s = crate::engine::detokenize(&toks);
-                nodes.push(Node::Run {
-                    text: s,
-                    bold: true,
-                    nor: false,
-                });
+            "mathrm" | "mathnormal" | "textnormal" | "textup" => {
+                nodes.extend(self.parse_styled_group(Some(false), Some(true), false));
             }
-            "mathit" => {
-                let toks = self.parse_raw_group();
-                let s = crate::engine::detokenize(&toks);
-                nodes.push(Node::Run {
-                    text: s,
-                    bold: false,
-                    nor: false,
-                });
+            "operatorname" | "operatorname*" => {
+                nodes.extend(self.parse_styled_group(None, Some(true), false));
             }
-            "mathsf" => {
-                let toks = self.parse_raw_group();
-                let s = crate::engine::detokenize(&toks);
-                nodes.push(Node::Run {
-                    text: s,
-                    bold: false,
-                    nor: true,
-                });
+            "mathop" | "mathord" | "mathrel" | "mathbin" | "mathopen" | "mathclose"
+            | "mathpunct" | "mathinner" | "ensuremath" => {
+                nodes.extend(self.parse_styled_group(None, None, false));
+            }
+            "mathbf" | "textbf" => {
+                nodes.extend(self.parse_styled_group(Some(true), Some(true), false));
+            }
+            "boldsymbol" | "bm" | "pmb" => {
+                nodes.extend(self.parse_styled_group(Some(true), None, false));
+            }
+            "mathit" | "textit" => {
+                nodes.extend(self.parse_styled_group(Some(false), Some(false), false));
+            }
+            "mathsf" | "mathsfit" | "textsf" => {
+                nodes.extend(self.parse_styled_group(None, Some(true), false));
+            }
+            "mathtt" | "texttt" => {
+                nodes.extend(self.parse_styled_group(None, Some(true), false));
             }
             "mathcal" | "mathscr" => {
-                let toks = self.parse_raw_group();
-                let s: String = crate::engine::detokenize(&toks)
-                    .chars()
-                    .map(|c| mathcal(c).unwrap_or(c))
-                    .collect();
-                nodes.push(Node::Run {
-                    text: s,
-                    bold: false,
-                    nor: false,
+                let mut parsed = self.parse_styled_group(None, Some(false), false);
+                visit_runs(&mut parsed, &mut |text, _, _| {
+                    *text = text.chars().map(|c| mathcal(c).unwrap_or(c)).collect();
                 });
+                nodes.extend(parsed);
             }
             "mathbb" => {
-                let toks = self.parse_raw_group();
-                let s: String = crate::engine::detokenize(&toks)
-                    .chars()
-                    .map(|c| mathbb(c).unwrap_or(c))
-                    .collect();
-                nodes.push(Node::Run {
-                    text: s,
-                    bold: false,
-                    nor: false,
+                let mut parsed = self.parse_styled_group(None, Some(false), false);
+                visit_runs(&mut parsed, &mut |text, _, _| {
+                    *text = text.chars().map(|c| mathbb(c).unwrap_or(c)).collect();
                 });
+                nodes.extend(parsed);
             }
             "mathfrak" => {
-                let toks = self.parse_raw_group();
-                let s: String = crate::engine::detokenize(&toks)
-                    .chars()
-                    .map(|c| mathfrak(c).unwrap_or(c))
-                    .collect();
-                nodes.push(Node::Run {
-                    text: s,
-                    bold: false,
-                    nor: false,
+                let mut parsed = self.parse_styled_group(None, Some(false), false);
+                visit_runs(&mut parsed, &mut |text, _, _| {
+                    *text = text.chars().map(|c| mathfrak(c).unwrap_or(c)).collect();
                 });
+                nodes.extend(parsed);
+            }
+            "rm" | "bf" | "it" | "sf" | "tt" | "cal" => {
+                let mut parsed = self.parse_seq(&|t| {
+                    t.is_egroup()
+                        || matches!(t, Token::Char('&', CatCode::Alignment))
+                        || matches!(t, Token::CtrlSeq(n) if n == "\\" || n == "end")
+                });
+                let (bold, nor) = match name {
+                    "bf" => (Some(true), Some(true)),
+                    "it" => (Some(false), Some(false)),
+                    _ => (Some(false), Some(true)),
+                };
+                visit_runs(&mut parsed, &mut |_, run_bold, run_nor| {
+                    if let Some(value) = bold {
+                        *run_bold = value;
+                    }
+                    if let Some(value) = nor {
+                        *run_nor = value;
+                    }
+                });
+                nodes.extend(coalesce_runs(parsed));
+            }
+            "boldmath" => self.bold = true,
+            "unboldmath" => self.bold = false,
+            "mathversion" => {
+                let version = crate::engine::detokenize(&self.parse_raw_group());
+                self.bold = version.trim() == "bold";
+            }
+            "mathchoice" => {
+                let display = self.parse_raw_group();
+                let text = self.parse_raw_group();
+                let script = self.parse_raw_group();
+                let scriptscript = self.parse_raw_group();
+                let selected = match self.style {
+                    MathStyle::Display => display,
+                    MathStyle::Text => text,
+                    MathStyle::Script => script,
+                    MathStyle::ScriptScript => scriptscript,
+                };
+                self.splice_tokens(selected);
             }
             "quad" => nodes.push(Node::Space(" ".into())),
             "qquad" => nodes.push(Node::Space(" ".into())),
@@ -1036,8 +1138,49 @@ impl<'a> MathParser<'a> {
                 let _ = self.parse_raw_group();
                 nodes.push(Node::Space(" ".into()));
             }
-            "displaystyle" | "textstyle" | "scriptstyle" | "scriptscriptstyle" | "limits"
-            | "nolimits" | "mod" | "bmod" => {}
+            "displaystyle" => self.style = MathStyle::Display,
+            "textstyle" => self.style = MathStyle::Text,
+            "scriptstyle" => self.style = MathStyle::Script,
+            "scriptscriptstyle" => self.style = MathStyle::ScriptScript,
+            "limits" | "nolimits" => {}
+            "smash" => {
+                let _ = self.parse_raw_group();
+            }
+            "hphantom" | "vphantom" => {
+                let e = self.parse_group_nodes();
+                nodes.push(Node::Phantom(e));
+            }
+            "mathstrut" => nodes.push(Node::Phantom(vec![Node::Run {
+                text: "(".into(),
+                bold: false,
+                nor: false,
+            }])),
+            "overset" | "stackrel" => {
+                let limit = self.parse_group_nodes();
+                let base = self.parse_group_nodes();
+                nodes.push(Node::Limit {
+                    upper: true,
+                    base,
+                    limit,
+                });
+            }
+            "underset" => {
+                let limit = self.parse_group_nodes();
+                let base = self.parse_group_nodes();
+                nodes.push(Node::Limit {
+                    upper: false,
+                    base,
+                    limit,
+                });
+            }
+            "mod" | "bmod" => {
+                nodes.push(Node::Run {
+                    text: "mod ".into(),
+                    bold: false,
+                    nor: true,
+                });
+                nodes.extend(self.parse_group_nodes());
+            }
             "pmod" => {
                 nodes.push(Node::Run {
                     text: "(mod".into(),
@@ -1063,7 +1206,15 @@ impl<'a> MathParser<'a> {
                     let neg = negate(s).unwrap_or("¬");
                     nodes.push(Node::Run {
                         text: neg.to_string(),
-                        bold: false,
+                        bold: self.bold,
+                        nor: false,
+                    });
+                } else if let Some(Token::Char(c, _)) = self.peek().cloned() {
+                    self.pos += 1;
+                    let neg = negate(&c.to_string()).unwrap_or("¬");
+                    nodes.push(Node::Run {
+                        text: neg.to_string(),
+                        bold: self.bold,
                         nor: false,
                     });
                 }
@@ -1192,7 +1343,7 @@ impl<'a> MathParser<'a> {
                     if lim {
                         nodes.push(Node::Nary {
                             chr: fname.to_string(),
-                            lim_loc: false,
+                            lim_loc: lim,
                             sub,
                             sup,
                             e,
@@ -1221,7 +1372,7 @@ impl<'a> MathParser<'a> {
                 } else if let Some(sym) = symbol(name) {
                     let nucleus = Node::Run {
                         text: sym.to_string(),
-                        bold: false,
+                        bold: self.bold,
                         nor: false,
                     };
                     nodes.push(self.maybe_scripts(nucleus));
@@ -1241,7 +1392,10 @@ impl<'a> MathParser<'a> {
     }
 
     fn expand_user_macro(&mut self, name: &str, nodes: &mut Vec<Node>) {
-        let meaning = self.st.defs.get(name).cloned();
+        let meaning = match self.st.defs.get(name).cloned() {
+            Some(Meaning::Let(inner)) => Some(*inner),
+            other => other,
+        };
         match meaning {
             Some(Meaning::Macro(m)) => {
                 // gather args from self.toks
@@ -1335,12 +1489,10 @@ impl<'a> MathParser<'a> {
                     let mut ex = Expander::new(self.st);
                     ex.expand_all(repl)
                 };
-                // splice expanded tokens into the stream at current position
-                let mut new_toks: Vec<Token> = vec![];
-                new_toks.extend(self.toks[..self.pos].iter().cloned());
-                new_toks.extend(expanded);
-                new_toks.extend(self.toks[self.pos..].iter().cloned());
-                self.toks = new_toks;
+                self.splice_tokens(expanded);
+            }
+            Some(Meaning::LetToken(token)) => {
+                self.splice_tokens(vec![token]);
             }
             _ => {
                 // unknown math symbol: warn once, render its name
@@ -1757,6 +1909,30 @@ impl<'a> MathParser<'a> {
     }
 }
 
+fn coalesce_runs(nodes: Vec<Node>) -> Vec<Node> {
+    let mut merged: Vec<Node> = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        match node {
+            Node::Run { text, bold, nor } => {
+                if let Some(Node::Run {
+                    text: previous,
+                    bold: previous_bold,
+                    nor: previous_nor,
+                }) = merged.last_mut()
+                {
+                    if *previous_bold == bold && *previous_nor == nor {
+                        previous.push_str(&text);
+                        continue;
+                    }
+                }
+                merged.push(Node::Run { text, bold, nor });
+            }
+            other => merged.push(other),
+        }
+    }
+    merged
+}
+
 fn sub_as_node(sub: Vec<Node>) -> Node {
     collapse(sub)
 }
@@ -1775,6 +1951,71 @@ fn collapse(nodes: Vec<Node>) -> Node {
             grow: false,
             content: nodes,
         },
+    }
+}
+
+/// Emits the inner content of m:oMath (no m:oMath wrapper).
+fn visit_runs(nodes: &mut [Node], visitor: &mut impl FnMut(&mut String, &mut bool, &mut bool)) {
+    for node in nodes {
+        match node {
+            Node::Run { text, bold, nor } => visitor(text, bold, nor),
+            Node::Frac { num, den, .. } => {
+                visit_runs(num, visitor);
+                visit_runs(den, visitor);
+            }
+            Node::Sqrt { rad, root } => {
+                visit_runs(rad, visitor);
+                if let Some(root) = root {
+                    visit_runs(root, visitor);
+                }
+            }
+            Node::Delimited { content, .. }
+            | Node::Phantom(content)
+            | Node::BorderBox(content)
+            | Node::Func { e: content, .. }
+            | Node::Acc { e: content, .. }
+            | Node::Bar { e: content, .. }
+            | Node::GroupChr { e: content, .. } => visit_runs(content, visitor),
+            Node::Sub { base, sub } => {
+                visit_runs(std::slice::from_mut(base.as_mut()), visitor);
+                visit_runs(sub, visitor);
+            }
+            Node::Sup { base, sup } => {
+                visit_runs(std::slice::from_mut(base.as_mut()), visitor);
+                visit_runs(sup, visitor);
+            }
+            Node::SubSup { base, sub, sup } => {
+                visit_runs(std::slice::from_mut(base.as_mut()), visitor);
+                visit_runs(sub, visitor);
+                visit_runs(sup, visitor);
+            }
+            Node::Nary { sub, sup, e, .. } => {
+                if let Some(sub) = sub {
+                    visit_runs(sub, visitor);
+                }
+                if let Some(sup) = sup {
+                    visit_runs(sup, visitor);
+                }
+                visit_runs(e, visitor);
+            }
+            Node::Matrix { rows, .. } => {
+                for row in rows {
+                    for cell in row {
+                        visit_runs(cell, visitor);
+                    }
+                }
+            }
+            Node::EqArr { rows } => {
+                for row in rows {
+                    visit_runs(row, visitor);
+                }
+            }
+            Node::Limit { base, limit, .. } => {
+                visit_runs(base, visitor);
+                visit_runs(limit, visitor);
+            }
+            Node::AlignMark | Node::Space(_) | Node::Empty => {}
+        }
     }
 }
 
@@ -2018,6 +2259,15 @@ fn emit_node(n: &Node) -> String {
             emit_omath(e)
         ),
         Node::BorderBox(e) => format!("<m:borderBox><m:e>{}</m:e></m:borderBox>", emit_omath(e)),
+        Node::Limit { upper, base, limit } => {
+            let element = if *upper { "limUpp" } else { "limLow" };
+            format!(
+                "<m:{0}><m:e>{1}</m:e><m:lim>{2}</m:lim></m:{0}>",
+                element,
+                emit_omath(base),
+                emit_omath(limit)
+            )
+        }
     }
 }
 
@@ -2124,5 +2374,54 @@ mod tests {
         let s = omml(&mut st, r"\begin{aligned}a&=b+c&=d\\x&=y\end{aligned}");
         assert_eq!(s.matches("&amp;").count(), 3, "{}", s);
         assert!(!s.contains("<m:aln/>"), "{}", s);
+    }
+
+    #[test]
+    fn font_commands_recurse_instead_of_printing_macro_names() {
+        let mut st = State::new();
+        let s = omml(
+            &mut st,
+            r"\mathbf{\alpha+\frac{x}{2}}+\boldsymbol{\beta}+\text{a \gamma b}",
+        );
+        assert!(
+            s.contains("α") && s.contains("β") && s.contains("γ"),
+            "{}",
+            s
+        );
+        assert!(s.contains("<m:f>"), "{}", s);
+        assert!(s.contains("<w:b/>"), "{}", s);
+        assert!(
+            s.contains(">a</") && s.contains("> </") && s.contains("γb"),
+            "{}",
+            s
+        );
+        assert!(!s.contains("alpha") && !s.contains("frac"), "{}", s);
+    }
+
+    #[test]
+    fn math_semantic_commands_select_branches_and_build_limits() {
+        let mut st = State::new();
+        let display = parse_math(
+            &mut st,
+            lex(r"\mathchoice{D}{T}{S}{SS}", &default_catcodes()),
+            true,
+        )
+        .unwrap();
+        assert!(display.contains("D"), "{}", display);
+        let script = omml(&mut st, r"x^{\mathchoice{D}{T}{S}{SS}}");
+        assert!(script.contains("S"), "{}", script);
+        assert!(
+            !script.contains(">D<") && !script.contains(">T<"),
+            "{}",
+            script
+        );
+        let s = omml(
+            &mut st,
+            r"\overset{\mathrm{top}}{=}+\beta^{\rm in}+\mathversion{bold}x",
+        );
+        assert!(s.contains("<m:limUpp>"), "{}", s);
+        assert!(s.contains("top") && s.contains("in"), "{}", s);
+        assert!(!s.contains("mathrm") && !s.contains("mathversion"), "{}", s);
+        assert!(s.contains("<w:b/>"), "{}", s);
     }
 }
