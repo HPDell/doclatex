@@ -25,7 +25,7 @@ All Rust code is under `src/` and is wired together as private modules of the bi
 - `src/token.rs`: TeX tokens, category codes, and the line-lazy lexer. Lazy lexing matters because catcode changes such as `\makeatletter` must affect characters later in the same source stream.
 - `src/engine.rs`: mutable compilation `State`, macro meanings and arguments, counters, conditionals, file inclusion, class/package loading, options, and the native-command table. This is the TeX expansion layer.
 - `src/parse.rs`: conversion of expanded tokens into the document model. It handles headings, paragraphs, inline styles, environments, lists, floats, tables, graphics, references, citations, glossaries, theorem environments, and display-math boundaries. It also contains image sizing and PDF-to-SVG conversion helpers.
-- `src/math.rs`: LaTeX math parser and direct emission of Office Math Markup Language (OMML) strings. It covers constructs including fractions, radicals, scripts, operators, delimiters, accents, matrices, cases, aligned rows, and user macros in math.
+- `src/math.rs`: LaTeX math parser and direct emission of Office Math Markup Language (OMML) strings. It covers constructs including fractions, radicals, scripts, operators, delimiters, accents, matrices, cases, aligned rows, and user macros in math. Structural commands map directly to OMML elements; alphabets, styles, `\mathchoice`, and similar commands recursively apply their semantics to parsed math nodes.
 - `src/model.rs`: the intermediate representation shared by parsing and output. `Document` contains `Block` values; paragraphs and other containers contain `Inline` values. Math is already OMML at this layer. Labels and warnings are also carried here.
 - `src/aux.rs`: reading and writing the project-specific `.aux` representation for labels, citations, bibliography files, and bibliography style.
 - `src/bib.rs`: internal BibTeX-file parser, citation ordering and compression, label generation, and entry formatting for numeric, alpha, and author-year styles. It also supports manually written `thebibliography` content through the parser.
@@ -61,7 +61,7 @@ doclatex --help
 doclatex --version
 ```
 
-`--output` is the long form of `-o`. Without it, output is the input path with a `.docx` extension. `-v`/`--verbose` enables four-stage progress reporting on standard error; warnings and the final output path are printed regardless of this flag. Relative input and output paths are resolved against the caller's original working directory. The input and output must be different files.
+`--output` is the long form of `-o`. Without it, output is the input path with a `.docx` extension. `-v`/`--verbose` enables per-operation progress on standard error: token activity during expansion, token percentages during parsing, files during bibliography resolution, and blocks/package parts during DOCX generation. It updates in place on a terminal and falls back to throttled plain lines when redirected; warnings and the final output path are printed regardless of this flag. Relative input and output paths are resolved against the caller's original working directory. The input and output must be different files.
 
 To run the demo without modifying the tracked example outputs, copy its inputs to a temporary directory:
 
@@ -82,7 +82,7 @@ A compile is a single process with two full expansion/parse passes:
 2. A fresh `State` and `Expander` expand the source. The expander lazily lexes source, processes user macros and primitives, loads local `.sty`/`.cls` files, and leaves parser-native commands in the token stream.
 3. `parse_document` builds the first `Document`. The program writes the sibling `.aux`, then resolves bibliography entries.
 4. The `.aux` is read back. A second fresh `State` expands and parses the original source with the first-pass labels available, while carrying forward the bibliography state. Bibliography resolution and `.aux` writing happen again.
-5. `docx::write_docx` renders the second document and overwrites/creates the requested output. Warnings are sorted and deduplicated before being printed to stderr; undefined-reference warnings from the completed second pass are filtered out. Fatal errors are printed with a `doclatex:` prefix and exit status 1.
+5. `docx::write_docx_with_progress` renders the second document and overwrites/creates the requested output; `docx::write_docx` remains the non-reporting wrapper. Warnings are sorted and deduplicated before being printed to stderr; undefined-reference warnings from the completed second pass are filtered out. Fatal errors are printed with a `doclatex:` prefix and exit status 1.
 
 Preserve this two-pass behavior when changing numbering, labels, citations, or macro state. Do not accidentally reuse the first-pass `State` in the second pass.
 
@@ -117,7 +117,7 @@ cargo test
 cargo fmt --check
 ```
 
-There are currently 50 unit tests, all in `src/main.rs`'s module tree. They cover lexer behavior, macro expansion, recursive class/package loading, counters, math OMML fragments, parser edge cases, image sizing, auxiliary data, bibliography formatting, and Word style selection.
+There are currently 60 unit tests, all in `src/main.rs`'s module tree. They cover lexer behavior, macro expansion, recursive class/package loading, counters, math OMML fragments, parser edge cases, image sizing, auxiliary data, bibliography formatting, and Word style selection.
 
 Run a focused test by its full test name or a substring, for example:
 

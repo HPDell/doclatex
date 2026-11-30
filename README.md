@@ -48,7 +48,8 @@ Class and package support is semantic but partial: recognizing a package name do
 
 - Inline and display LaTeX mathematics converted directly to editable Office Math Markup Language (OMML), rather than embedded as screenshots.
 - Fractions, radicals, superscripts/subscripts, n-ary operators and limits, delimiters, accents, over/under braces, matrices, arrays, cases, boxed expressions, phantom content, and common Greek/symbol/operator commands.
-- Math alphabets and text commands such as `\mathrm`, `\mathbf`, `\mathcal`, `\mathbb`, `\mathfrak`, and `\text`.
+- Math alphabets and text commands such as `\mathrm`, `\mathbf`, `\mathcal`, `\mathbb`, `\mathfrak`, and `\text`; their arguments are recursively converted, preserving nested symbols and OMML structures rather than printing macro source.
+- Semantic handling for `\mathchoice`, math style/version declarations, bold math, `\operatorname`, `\overset`/`\underset`, extensible arrows, and user-defined math macros.
 - `equation`, `align`, `gather`, `multline`, `alignat`, `eqnarray`, and related starred environments, plus `subequations` and per-row `\nonumber`/`\notag` handling.
 - Alignment at `&` positions through Word's manual alignment markers.
 - Equation numbers generated with Word `SEQ` fields and placed using the professional-math `#(number)` convention.
@@ -87,7 +88,8 @@ The bibliography formatter is intentionally smaller than BibTeX's `.bst` languag
 - `\includegraphics` sizing through `width`, `height`, and `scale`, including lengths relative to `\textwidth` while preserving aspect ratio when appropriate.
 - Centered images with a dedicated `Picture` style that keeps the image with the following paragraph.
 - Figure/table captions, labels, and separate built-in `Caption` and custom `TableCaption` styles.
-- Centered `tabular`, `tabularx`, and `tabular*` output with column alignment, paragraph-column widths, rules, borders, and supported cell spanning.
+- Centered `tabular`, `tabularx`, and `tabular*` output with total-width handling, `X` and `p`/`m`/`b` columns, repeated column specifications, explicit Word grid/cell widths, and horizontal/vertical alignment.
+- `booktabs` rules, partial `\cline`/`\cmidrule` borders, row heights, cell/row colors, `\makecell` line breaks, and `\multicolumn`/`\multirow` spanning with Word vertical-merge continuation cells. Table formatting commands are consumed as formatting rather than emitted as cell text.
 - Table text uses the `TableText` style: single spacing and no first-line or hanging indentation.
 
 ### Word document generation
@@ -130,7 +132,7 @@ Or run the release binary directly:
 target/release/doclatex path/to/main.tex -o path/to/main.docx
 ```
 
-If `-o`/`--output` is omitted, the input extension is replaced with `.docx`. Use `-v` or `--verbose` to print four compilation stages to standard error; by default, only warnings and the final output path are printed. Each compile automatically performs two expansion/parsing passes and writes an `.aux` file beside the input file. Existing output and `.aux` files are overwritten.
+If `-o`/`--output` is omitted, the input extension is replaced with `.docx`. Use `-v` or `--verbose` to show progress inside each operation on standard error: source expansion reports token activity, parsing reports token percentages, bibliography resolution reports files, and DOCX generation reports blocks and package parts. In an interactive terminal, the current operation updates in place; redirected output uses throttled plain text lines without terminal control characters. By default, only warnings and the final output path are printed. Each compile automatically performs two expansion/parsing passes and writes an `.aux` file beside the input file. Existing output and `.aux` files are overwritten.
 
 Relative input and output paths are resolved against the directory from which DocLaTeX is invoked. Included sources, classes, packages, graphics, and bibliographies should therefore remain available at their original project-relative paths.
 

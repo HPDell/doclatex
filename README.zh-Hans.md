@@ -48,7 +48,8 @@ DocLaTeX 是一个实验性的 Rust 命令行工具，可将面向学术写作�
 
 - 将行内和行间 LaTeX 数学公式直接转换为可编辑的 Office Math Markup Language（OMML），而不是插入公式截图。
 - 支持分式、根式、上下标、大型运算符及其上下限、定界符、重音符号、上下花括号、矩阵、数组、cases、方框表达式、幻影内容和常见希腊字母/符号/算子命令。
-- 支持 `\mathrm`、`\mathbf`、`\mathcal`、`\mathbb`、`\mathfrak`、`\text` 等数学字母和文本命令。
+- 支持 `\mathrm`、`\mathbf`、`\mathcal`、`\mathbb`、`\mathfrak`、`\text` 等数学字母和文本命令；参数会递归转换，保留嵌套符号与 OMML 结构，而不是输出宏源码。
+- 按语义处理 `\mathchoice`、数学样式/版本声明、粗体数学、`\operatorname`、`\overset`/`\underset`、可扩展箭头和用户自定义数学宏。
 - 支持 `equation`、`align`、`gather`、`multline`、`alignat`、`eqnarray` 及对应的星号环境，并支持 `subequations` 和逐行 `\nonumber`/`\notag`。
 - 在 `&` 对应位置使用 Word 手动对齐标记实现对齐。
 - 使用 Word `SEQ` 域生成公式编号，并按照专业模式公式的 `#(编号)` 约定安排编号位置。
@@ -87,7 +88,8 @@ DocLaTeX 是一个实验性的 Rust 命令行工具，可将面向学术写作�
 - `\includegraphics` 支持 `width`、`height` 和 `scale`，包括相对于 `\textwidth` 的长度，并在适当情况下保持纵横比。
 - 图片默认居中，使用专门的 `Picture`（图片）样式，并设置为与下段同页。
 - 支持图片/表格题注和标签，分别使用内置 `Caption`（题注）与自定义 `TableCaption`（表格题注）样式。
-- `tabular`、`tabularx` 和 `tabular*` 默认居中，支持列对齐、段落列宽、横线、边框和已实现的单元格跨行/跨列。
+- `tabular`、`tabularx` 和 `tabular*` 默认居中，支持总宽度、`X` 与 `p`/`m`/`b` 列、重复列格式、明确的 Word 表格网格/单元格宽度以及水平和垂直对齐。
+- 支持 `booktabs` 横线、`\cline`/`\cmidrule` 局部边框、行高、单元格/行颜色、`\makecell` 换行以及 `\multicolumn`/`\multirow` 跨列/跨行，并生成 Word 垂直合并继续单元格。表格格式命令会转换为格式，不会作为单元格文本输出。
 - 表格内容使用 `TableText`（表格正文）样式：单倍行距，无首行缩进或悬挂缩进。
 
 ### Word 文档生成
@@ -130,7 +132,7 @@ cargo run -- path/to/main.tex --output path/to/main.docx
 target/release/doclatex path/to/main.tex -o path/to/main.docx
 ```
 
-如果省略 `-o`/`--output`，会将输入文件的扩展名替换为 `.docx`。使用 `-v` 或 `--verbose` 可向标准错误输出四个编译阶段的进度；默认仅输出警告和最终输出路径。每次编译自动执行两遍展开/解析，并在输入文件旁写入 `.aux` 文件。已有输出文件和 `.aux` 文件会被覆盖。
+如果省略 `-o`/`--output`，会将输入文件的扩展名替换为 `.docx`。使用 `-v` 或 `--verbose` 可在标准错误中显示每项实际操作内部的进度：源码展开显示已处理的 token 活动数，文档解析显示 token 百分比，参考文献解析显示文件进度，DOCX 生成显示文档块和打包部件进度。在交互式终端中，当前进度会原地更新；重定向输出时使用经过节流的普通文本行，不含终端控制字符。默认仅输出警告和最终输出路径。每次编译自动执行两遍展开/解析，并在输入文件旁写入 `.aux` 文件。已有输出文件和 `.aux` 文件会被覆盖。
 
 相对输入和输出路径均相对于调用 DocLaTeX 时所在的目录解析。被包含的源码、文档类、宏包、图片和参考文献应保留在项目原有的相对路径上。
 
