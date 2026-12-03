@@ -12,8 +12,8 @@ The main goals are to preserve document semantics rather than approximate a PDF 
 
 ### Macro expansion and source processing
 
-- TeX-aware, lazy tokenization with category-code changes such as `\makeatletter` and `\makeatother`.
-- Macro definitions using `\def`, `\gdef`, `\edef`, `\xdef`, `\let`, `\newcommand`, `\renewcommand`, `\providecommand`, and `\DeclareRobustCommand`.
+- TeX-aware, lazy tokenization with category-code changes such as `\makeatletter` and `\makeatother`; category-code changes are restored at group boundaries.
+- Macro definitions using `\def`, `\gdef`, `\edef`, `\xdef`, `\let`, `\newcommand`, `\renewcommand`, `\providecommand`, and `\DeclareRobustCommand`. `\let` aliases participate in `\ifx` comparisons using their actual meanings.
 - A supported subset of `xparse` argument specifications through `\NewDocumentCommand` and related commands, including mandatory and optional arguments.
 - User macro expansion in both text and mathematics, including custom math operators.
 - Conditionals, counters, number formatting, user-defined environments, and theorem declarations.
@@ -23,8 +23,9 @@ The main goals are to preserve document semantics rather than approximate a PDF 
 ### Document classes and packages
 
 - Parsing of `\documentclass`, `\LoadClass`, `\usepackage`, and `\RequirePackage`.
-- Loading macro definitions from local `.cls` and `.sty` files, including files loaded from other class or package files.
+- Execution of local `.cls` and `.sty` source, including files loaded from other class or package files. Definitions, conditionals, and supported primitives are processed during loading; non-semantic package output is kept out of the document.
 - Class/package option handling, including option declaration, processing, execution, and forwarding.
+- A 100000-step expansion budget per class/package file. If it is exceeded, DocLaTeX restores the previous state, discards that file's output, and warns instead of hanging or leaking partial definitions. Internal package redefinitions do not displace commands handled natively by the parser, but subsequent user redefinitions in the document remain effective.
 - File lookup relative to the current source file and project directory, with additional colon-separated search directories from `TEXINPUTS`.
 - Built-in handling for common `article`, `report`, and `book` behavior, selected font-size and `a4paper` options, and basic Chinese class/package behavior.
 - Recognition of common scholarly packages such as `amsmath`, `graphicx`, `hyperref`, `glossaries`, `natbib`, `cleveref`, `booktabs`, and `geometry`.
@@ -41,15 +42,18 @@ Class and package support is semantic but partial: recognizing a package name do
 - Bold, italic, slanted, small-caps, underlined, struck-through, monospaced, colored, highlighted, superscript, and subscript text.
 - Itemized, enumerated, nested, custom-label, and description lists.
 - Footnotes, external hyperlinks, verbatim text, and `lstlisting` content.
+- Common text accents, using precomposed Unicode characters where available and combining marks otherwise.
 - `abstract`, quotation, alignment, `minipage`, theorem-like, and user-defined environments.
 - Generic paragraph-based environments receive their own Word paragraph style; `abstract` uses the dedicated `Abstract` style.
 
 ### Mathematics
 
-- Inline and display LaTeX mathematics converted directly to editable Office Math Markup Language (OMML), rather than embedded as screenshots.
+- Inline and display LaTeX mathematics converted directly to editable Office Math Markup Language (OMML), rather than embedded as screenshots. Delimiters remain upright, including inside italic math groups.
+- Display mathematics shares its surrounding Word paragraph, using line breaks before and after the formula instead of introducing standalone equation paragraphs.
 - Fractions, radicals, superscripts/subscripts, n-ary operators and limits, delimiters, accents, over/under braces, matrices, arrays, cases, boxed expressions, phantom content, and common Greek/symbol/operator commands.
 - Math alphabets and text commands such as `\mathrm`, `\mathbf`, `\mathcal`, `\mathbb`, `\mathfrak`, and `\text`; their arguments are recursively converted, preserving nested symbols and OMML structures rather than printing macro source.
 - Semantic handling for `\mathchoice`, math style/version declarations, bold math, `\operatorname`, `\overset`/`\underset`, extensible arrows, and user-defined math macros.
+- Standard LaTeX/amsmath commands already supported by the OMML converter keep their mathematical meaning when class/package source is executed, rather than being expanded into unrelated spacing or internal control sequences.
 - `equation`, `align`, `gather`, `multline`, `alignat`, `eqnarray`, and related starred environments, plus `subequations` and per-row `\nonumber`/`\notag` handling.
 - Alignment at `&` positions through Word's manual alignment markers.
 - Equation numbers generated with Word `SEQ` fields and placed using the professional-math `#(number)` convention.
@@ -67,9 +71,9 @@ Class and package support is semantic but partial: recognizing a package name do
 
 - Direct parsing of `.bib` files; no external BibTeX installation is required.
 - Multiple bibliography files, multiple citation keys, citation-ordering/compression behavior, and `\nocite{*}`.
-- `\cite`, `\citet`, `\citep`, `\citealt`, `\citealp`, `\citeauthor`, `\citeyear`, `\citeyearpar`, and `\citeonline`.
+- `\cite`, `\citet`, `\citep`, `\citealt`, `\citealp`, `\citeauthor`, `\citeyear`, `\citeyearpar`, and `\citeonline`, including prenote/postnote optional arguments where applicable.
 - Numeric, alphabetic, IEEE-like, and author-year output for recognized `plain`, `unsrt`, `alpha`, `abbrv`, `ieeetr`/`IEEEtran`, `apalike`, and related styles.
-- Manually written `thebibliography` environments and `\bibitem` entries.
+- Manually written `thebibliography` environments and `\bibitem` entries, with entries and numbering preserved across the second compilation pass.
 - Bibliography entries with internal links from citations.
 
 The bibliography formatter is intentionally smaller than BibTeX's `.bst` language and does not reproduce every journal style.
@@ -85,6 +89,7 @@ The bibliography formatter is intentionally smaller than BibTeX's `.bst` languag
 
 - PNG, JPEG, and SVG images embedded directly in the DOCX package.
 - PDF figures converted to SVG and embedded; only the first PDF page is used.
+- `\graphicspath{{figures/}{...}}` search directories for `\includegraphics`, with or without a filename extension.
 - `\includegraphics` sizing through `width`, `height`, and `scale`, including lengths relative to `\textwidth` while preserving aspect ratio when appropriate.
 - Centered images with a dedicated `Picture` style that keeps the image with the following paragraph.
 - Figure/table captions, labels, and separate built-in `Caption` and custom `TableCaption` styles.
@@ -167,15 +172,21 @@ This is especially relevant for the table of contents, page references, equation
 - **Advanced tables and floats:** `longtable`, complex multi-page tables, subfloat layouts, and all `array`/package extensions are not fully reproduced.
 - **Byte-for-byte visual equivalence:** The output is a semantic Word document, not a replica of LaTeX-produced PDF pages.
 
-Unsupported commands are often rendered literally or skipped with a warning so that conversion can continue. This best-effort behavior can produce incomplete documents; warnings should not be ignored for production use.
+Unsupported control sequences are generally discarded with a warning, while readable text in their groups is retained when possible; some unsupported environments are skipped as a whole. Class/package expansion-budget rollback and missing definitions can remove intended content. This best-effort behavior can therefore produce incomplete documents, and warnings should not be ignored for production use.
 
 ## Development
 
-Run the unit tests and formatting check from the repository root:
+Run the 79 unit tests and formatting check from the repository root:
 
 ```sh
 cargo test
 cargo fmt --check
+```
+
+When the local real-paper fixture is available under `target/release/test`, also run its ignored end-to-end test. This compiles `main.tex`, checks that `\graphicspath{{figures/}}` resolves all eight PDF figures, and verifies the resulting DOCX media entries:
+
+```sh
+cargo test --test real_paper -- --ignored
 ```
 
 The implementation is a single Rust binary crate. Its main stages are `token.rs` (lexing), `engine.rs` (macro expansion and class/package loading), `parse.rs` (document semantics), `math.rs` (OMML), `bib.rs` (bibliographies), `aux.rs` (two-pass data), and `docx.rs` (OOXML/DOCX output).

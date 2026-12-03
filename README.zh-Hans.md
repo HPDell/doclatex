@@ -12,8 +12,8 @@ DocLaTeX 是一个实验性的 Rust 命令行工具，可将面向学术写作�
 
 ### 宏展开与源码处理
 
-- 面向 TeX 的惰性词法分析，支持 `\makeatletter`、`\makeatother` 等类别码（category code）变更。
-- 支持 `\def`、`\gdef`、`\edef`、`\xdef`、`\let`、`\newcommand`、`\renewcommand`、`\providecommand` 和 `\DeclareRobustCommand` 定义宏。
+- 面向 TeX 的惰性词法分析，支持 `\makeatletter`、`\makeatother` 等类别码（category code）变更，并在分组边界恢复类别码。
+- 支持 `\def`、`\gdef`、`\edef`、`\xdef`、`\let`、`\newcommand`、`\renewcommand`、`\providecommand` 和 `\DeclareRobustCommand` 定义宏；`\ifx` 比较会按 `\let` 别名的实际含义判断。
 - 通过 `\NewDocumentCommand` 等相关命令支持部分 `xparse` 参数格式，包括必选参数和可选参数。
 - 在正文和数学公式中展开用户宏，并支持自定义数学算子。
 - 支持条件判断、计数器、数字格式、自定义环境和定理声明。
@@ -23,8 +23,9 @@ DocLaTeX 是一个实验性的 Rust 命令行工具，可将面向学术写作�
 ### 文档类与宏包
 
 - 解析 `\documentclass`、`\LoadClass`、`\usepackage` 和 `\RequirePackage`。
-- 从本地 `.cls` 和 `.sty` 文件加载宏定义，包括由其他文档类或宏包继续加载的文件。
+- 执行本地 `.cls` 和 `.sty` 源码，包括由其他文档类或宏包继续加载的文件；加载时处理定义、条件判断和已支持的原语，并将无语义的宏包输出与文档正文隔离。
 - 支持文档类/宏包选项，包括选项声明、处理、执行和转发。
+- 每个文档类/宏包文件有 100000 步展开预算；超限后恢复之前的状态、丢弃该文件输出并发出警告，避免程序卡住或泄漏不完整定义。宏包内部重定义不会取代解析器原生处理的命令，但文档正文中的后续用户重定义仍然有效。
 - 相对于当前源码文件及项目目录查找文件，并支持通过 `TEXINPUTS` 指定以冒号分隔的附加搜索目录。
 - 内置常见的 `article`、`report`、`book` 行为，支持部分字号选项、`a4paper` 选项和基础中文文档类/宏包行为。
 - 识别 `amsmath`、`graphicx`、`hyperref`、`glossaries`、`natbib`、`cleveref`、`booktabs`、`geometry` 等常见学术写作宏包。
@@ -41,15 +42,18 @@ DocLaTeX 是一个实验性的 Rust 命令行工具，可将面向学术写作�
 - 支持粗体、斜体、倾斜体、小型大写字母、下划线、删除线、等宽字体、文字颜色、高亮、上标和下标。
 - 支持项目符号列表、编号列表、嵌套列表、自定义项目标签和描述列表。
 - 支持脚注、外部超链接、 verbatim 文本和 `lstlisting` 内容。
+- 支持常见文本重音符号，优先使用 Unicode 预组合字符，其余情况使用组合附加符号。
 - 支持 `abstract`、引文、对齐、`minipage`、定理类和用户自定义环境。
 - 其他以段落形式呈现的环境会生成对应的 Word 段落样式；`abstract` 使用专门的 `Abstract` 样式。
 
 ### 数学公式
 
-- 将行内和行间 LaTeX 数学公式直接转换为可编辑的 Office Math Markup Language（OMML），而不是插入公式截图。
+- 将行内和行间 LaTeX 数学公式直接转换为可编辑的 Office Math Markup Language（OMML），而不是插入公式截图；括号等定界符保持正体，包括位于斜体数学分组内的情况。
+- 行间公式与前后正文共用 Word 段落，在公式前后使用换行符，不再生成独立的公式段落。
 - 支持分式、根式、上下标、大型运算符及其上下限、定界符、重音符号、上下花括号、矩阵、数组、cases、方框表达式、幻影内容和常见希腊字母/符号/算子命令。
 - 支持 `\mathrm`、`\mathbf`、`\mathcal`、`\mathbb`、`\mathfrak`、`\text` 等数学字母和文本命令；参数会递归转换，保留嵌套符号与 OMML 结构，而不是输出宏源码。
 - 按语义处理 `\mathchoice`、数学样式/版本声明、粗体数学、`\operatorname`、`\overset`/`\underset`、可扩展箭头和用户自定义数学宏。
+- 执行文档类/宏包源码时，OMML 转换器已支持的标准 LaTeX/amsmath 命令会保留其数学语义，不会展开为无关的间距或内部控制序列。
 - 支持 `equation`、`align`、`gather`、`multline`、`alignat`、`eqnarray` 及对应的星号环境，并支持 `subequations` 和逐行 `\nonumber`/`\notag`。
 - 在 `&` 对应位置使用 Word 手动对齐标记实现对齐。
 - 使用 Word `SEQ` 域生成公式编号，并按照专业模式公式的 `#(编号)` 约定安排编号位置。
@@ -67,9 +71,9 @@ DocLaTeX 是一个实验性的 Rust 命令行工具，可将面向学术写作�
 
 - 直接解析 `.bib` 文件，无需安装外部 BibTeX。
 - 支持多个参考文献文件、一条命令中的多个引用键、引用排序/压缩行为以及 `\nocite{*}`。
-- 支持 `\cite`、`\citet`、`\citep`、`\citealt`、`\citealp`、`\citeauthor`、`\citeyear`、`\citeyearpar` 和 `\citeonline`。
+- 支持 `\cite`、`\citet`、`\citep`、`\citealt`、`\citealp`、`\citeauthor`、`\citeyear`、`\citeyearpar` 和 `\citeonline`，并在适用时支持前置注/后置注可选参数。
 - 对识别到的 `plain`、`unsrt`、`alpha`、`abbrv`、`ieeetr`/`IEEEtran`、`apalike` 及相关样式，生成数字型、字母型、IEEE 风格或作者—年份型输出。
-- 支持手写的 `thebibliography` 环境和 `\bibitem` 条目。
+- 支持手写的 `thebibliography` 环境和 `\bibitem` 条目，并在第二遍编译时保留条目和编号。
 - 支持从引文跳转到对应参考文献条目的内部链接。
 
 这里的参考文献格式化器比 BibTeX 的 `.bst` 语言更精简，无法复现所有期刊样式。
@@ -85,6 +89,7 @@ DocLaTeX 是一个实验性的 Rust 命令行工具，可将面向学术写作�
 
 - 将 PNG、JPEG 和 SVG 图片直接嵌入 DOCX 包。
 - 将 PDF 图片转换为 SVG 后嵌入；仅使用 PDF 的第一页。
+- 支持通过 `\graphicspath{{figures/}{...}}` 设置 `\includegraphics` 的图片搜索目录，文件名可以省略扩展名。
 - `\includegraphics` 支持 `width`、`height` 和 `scale`，包括相对于 `\textwidth` 的长度，并在适当情况下保持纵横比。
 - 图片默认居中，使用专门的 `Picture`（图片）样式，并设置为与下段同页。
 - 支持图片/表格题注和标签，分别使用内置 `Caption`（题注）与自定义 `TableCaption`（表格题注）样式。
@@ -167,15 +172,21 @@ cargo run -- "$tmpdir/demo.tex" --output "$tmpdir/result.docx"
 - **高级表格与浮动体：** 尚未完整复现 `longtable`、复杂跨页表格、子浮动体布局以及全部 `array`/宏包扩展。
 - **逐像素的视觉一致性：** 输出是保留语义的 Word 文档，而不是 LaTeX 所生成 PDF 页面的复制品。
 
-不支持的命令通常会被原样保留或跳过并产生警告，以便继续转换。这种尽力而为的行为可能生成不完整的文档；用于正式文档时不应忽略警告。
+不支持的控制序列通常会被丢弃并产生警告，其分组中的可读文本会尽可能保留；部分不支持的环境会整体跳过。文档类/宏包展开预算回滚和缺失定义也可能导致预期内容丢失。因此，这种尽力而为的行为可能生成不完整的文档，用于正式文档时不应忽略警告。
 
 ## 开发
 
-在仓库根目录运行单元测试和格式检查：
+在仓库根目录运行 79 项单元测试和格式检查：
 
 ```sh
 cargo test
 cargo fmt --check
+```
+
+如果 `target/release/test` 下已有本地真实论文案例，还应显式运行其端到端测试。该测试会编译 `main.tex`，检查 `\graphicspath{{figures/}}` 能否解析全部 8 张 PDF 图片，并验证生成 DOCX 中的媒体条目：
+
+```sh
+cargo test --test real_paper -- --ignored
 ```
 
 项目采用单一 Rust 二进制 crate。主要阶段包括 `token.rs`（词法分析）、`engine.rs`（宏展开及文档类/宏包加载）、`parse.rs`（文档语义）、`math.rs`（OMML）、`bib.rs`（参考文献）、`aux.rs`（两遍编译数据）和 `docx.rs`（OOXML/DOCX 输出）。

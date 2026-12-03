@@ -4,7 +4,7 @@
 
 DocLaTeX (`doclatex` 0.1.0) is a Rust command-line program that converts LaTeX source for scholarly documents directly into Microsoft Word `.docx` files. It does not invoke a LaTeX engine or BibTeX. Instead, it implements its own lexer, macro expander, document parser, bibliography processor, math-to-OMML converter, and OOXML writer.
 
-The implementation supports a substantial but incomplete LaTeX subset. Unsupported input is often retained literally or skipped with a warning rather than causing conversion to fail. For example, `tikzpicture` content and the lists of figures/tables are explicitly unsupported. Do not describe the tool as a complete TeX implementation.
+The implementation supports a substantial but incomplete LaTeX subset. Unsupported control sequences and unsupported math commands are generally discarded with a warning rather than causing conversion to fail; ordinary text in their groups is still parsed when possible. Some environments, such as `tikzpicture`, and the lists of figures/tables are explicitly skipped. Do not describe the tool as a complete TeX implementation.
 
 The repository is a single Cargo binary package using Rust edition 2021. There is no library target, web service, plugin system, or long-running runtime. `README.md` contains the English user documentation and `README.zh-Hans.md` is its Simplified Chinese counterpart; keep their feature and limitation descriptions synchronized. The source remains the authoritative description of current behavior.
 
@@ -31,7 +31,7 @@ All Rust code is under `src/` and is wired together as private modules of the bi
 - `src/bib.rs`: internal BibTeX-file parser, citation ordering and compression, label generation, and entry formatting for numeric, alpha, and author-year styles. It also supports manually written `thebibliography` content through the parser.
 - `src/docx.rs`: OOXML string generation and ZIP packaging. It writes the document, relationships, styles, numbering, footnotes, settings, properties, content types, and media parts. Cross-references, equation sequence numbers, and the table of contents use Word fields with cached text.
 
-`tests/` exists but is empty. All automated tests are inline `#[cfg(test)]` modules in the source files.
+Unit tests are inline `#[cfg(test)]` modules in the source files. `tests/real_paper.rs` contains an ignored end-to-end test for the locally available `target/release/test/main.tex` paper and its assets; it verifies that `\graphicspath{{figures/}}` resolves all eight referenced PDF figures.
 
 `examples/demo.tex` is the compact feature demonstration. It uses `refs.bib`, `pixel.png`, and `vector.pdf`; its checked-in `demo.aux` and `demo.docx` are example outputs, not automatically compared golden files. `examples/attention-is-all-you-need/` is a larger multi-file example with a custom `.sty`, local graphics, recursive `\input` files, and a checked-in `.docx`.
 
@@ -79,7 +79,7 @@ This demo includes a PDF figure, so it needs either `pdftocairo` or `mutool` on 
 A compile is a single process with two full expansion/parse passes:
 
 1. `main` reads the root `.tex` file, resolves input/output paths, and changes the process working directory to the input file's parent directory.
-2. A fresh `State` and `Expander` expand the source. The expander lazily lexes source, processes user macros and primitives, loads local `.sty`/`.cls` files, and leaves parser-native commands in the token stream.
+2. A fresh `State` and `Expander` expand the source. The expander lazily lexes source, executes user macros and primitives, executes local `.sty`/`.cls` source rather than merely scanning definitions, and leaves parser-native commands in the token stream. Class/package output is isolated from the document. Each definition file has a 100000-step and 100000-output-token budget; exhaustion rolls back its state and output and emits a warning. Successfully loaded files cannot permanently override parser-native commands internally, while later user redefinitions in the document body remain effective. Grouping currently restores category codes, not the complete TeX macro/register scope model.
 3. `parse_document` builds the first `Document`. The program writes the sibling `.aux`, then resolves bibliography entries.
 4. The `.aux` is read back. A second fresh `State` expands and parses the original source with the first-pass labels available, while carrying forward the bibliography state. Bibliography resolution and `.aux` writing happen again.
 5. `docx::write_docx_with_progress` renders the second document and overwrites/creates the requested output; `docx::write_docx` remains the non-reporting wrapper. Warnings are sorted and deduplicated before being printed to stderr; undefined-reference warnings from the completed second pass are filtered out. Fatal errors are printed with a `doclatex:` prefix and exit status 1.
@@ -90,7 +90,7 @@ File lookup is path-sensitive:
 
 - The root input's directory becomes the process working directory.
 - Nested `\input`, package, and class lookup considers the current source file's directory, the working directory, and colon-separated directories in `TEXINPUTS`.
-- Graphics and bibliography paths are resolved in the job-directory context established by `main`.
+- Graphics and bibliography paths are resolved in the job-directory context established by `main`. Graphics lookup tries the literal path first, then each directory declared by `\graphicspath`, and finally supported extensions when the filename has none.
 - The `.aux` path is always the input path with its extension replaced by `.aux`, regardless of `-o`.
 
 The DOCX writer emits Word fields marked dirty and enables `updateFields` in settings. Cached values are still written into the document. Visual verification in Word or another compatible editor may require updating fields, especially for the table of contents and page references.
@@ -100,7 +100,7 @@ The DOCX writer emits Word fields marked dirty and enables `updateFields` in set
 - Follow standard `rustfmt` formatting and the existing Rust naming conventions: `snake_case` functions/modules, `CamelCase` types, and uppercase constants.
 - Match the existing module-level `//!` documentation and large section-comment style where useful. Most implementation code is intentionally direct and lightly commented.
 - Keep the stages separate: tokenization in `token.rs`, expansion and mutable TeX state in `engine.rs`, document semantics in `parse.rs`, shared data types in `model.rs`, and Word packaging in `docx.rs`.
-- A new parser-handled control sequence may need to be added to `is_native` in `engine.rs` so expansion does not consume or alter it. Add its semantics in `parse.rs`, reuse or extend model variants, and add corresponding OOXML rendering. Math-specific behavior belongs in `math.rs`.
+- A new parser-handled control sequence may need to be added to `is_native` in `engine.rs` so expansion does not consume or alter it. Add its semantics in `parse.rs`, reuse or extend model variants, and add corresponding OOXML rendering. Standard LaTeX/amsmath commands already understood by `math.rs` are additionally protected by `is_math_native`, preventing package definitions from reducing them to low-level typesetting fragments. Math-specific behavior belongs in `math.rs`.
 - The expander and parser use token vectors and cursor positions extensively. When consuming, restoring, or splicing tokens, preserve group balance, source ordering, and unconsumed input.
 - Nonfatal unsupported constructs and missing assets generally use `State::warn` and conversion continues. Reserve returned errors for failures that prevent the requested compile from completing. Keep warning messages consistent with the existing lowercase style.
 - OOXML and OMML are assembled as strings. Escape dynamic text and attributes with the existing helpers, preserve namespace prefixes, and keep relationship IDs, content-type declarations, bookmark names, and media filenames synchronized with the parts actually written.
@@ -117,7 +117,15 @@ cargo test
 cargo fmt --check
 ```
 
-There are currently 60 unit tests, all in `src/main.rs`'s module tree. They cover lexer behavior, macro expansion, recursive class/package loading, counters, math OMML fragments, parser edge cases, image sizing, auxiliary data, bibliography formatting, and Word style selection.
+There are currently 79 unit tests, all in `src/main.rs`'s module tree. They cover lexer behavior, macro expansion, recursive class/package loading, expansion rollback, native-command restoration, category-code grouping, counters, math OMML fragments, parser edge cases, text accents and glue consumption, image lookup through `\graphicspath`, image sizing, auxiliary data, manual-bibliography preservation across passes, citation optional arguments, bibliography formatting, and Word style selection.
+
+The real-paper integration test is ignored by default because its fixture is a local, untracked project. When `target/release/test/main.tex` and its assets are available, run:
+
+```sh
+cargo test --test real_paper -- --ignored
+```
+
+The test invokes the actual CLI, checks for graphics/PDF conversion failures, and requires all eight images in the generated DOCX. Its temporary output is removed after success.
 
 Run a focused test by its full test name or a substring, for example:
 
