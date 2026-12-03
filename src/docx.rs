@@ -55,6 +55,7 @@ struct Renderer {
     environment_styles: Vec<String>,
     used_environments: Vec<String>,
     last_was_paragraph: bool,
+    last_was_display_math: bool,
 }
 
 pub fn write_docx(path: &Path, doc: &Document) -> Result<(), Box<dyn std::error::Error>> {
@@ -66,21 +67,7 @@ pub fn write_docx_with_progress(
     doc: &Document,
     progress: Option<crate::progress::Progress>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut renderer = Renderer {
-        xml: String::new(),
-        relationships: Vec::new(),
-        images: Vec::new(),
-        footnote_sources: doc.footnotes.clone(),
-        next_source_footnote: 0,
-        footnotes: Vec::new(),
-        bookmark_id: 1,
-        drawing_id: 1,
-        list_depth: 0,
-        table_depth: 0,
-        environment_styles: vec![],
-        used_environments: vec![],
-        last_was_paragraph: false,
-    };
+    let mut renderer = Renderer::new(doc);
     for (index, block) in doc.blocks.iter().enumerate() {
         renderer.block(block, None);
         if let Some(progress) = &progress {
@@ -104,7 +91,7 @@ pub fn write_docx_with_progress(
     );
     let document_rels = renderer.document_relationships();
     let footnotes = renderer.footnotes_xml();
-    let styles = styles(&renderer.used_environments);
+    let styles = styles(&renderer.used_environments, doc.line_stretch);
     let images = renderer.images;
     if let Some(progress) = &progress {
         progress.finish();
@@ -143,6 +130,25 @@ pub fn write_docx_with_progress(
 }
 
 impl Renderer {
+    fn new(doc: &Document) -> Renderer {
+        Renderer {
+            xml: String::new(),
+            relationships: Vec::new(),
+            images: Vec::new(),
+            footnote_sources: doc.footnotes.clone(),
+            next_source_footnote: 0,
+            footnotes: Vec::new(),
+            bookmark_id: 1,
+            drawing_id: 1,
+            list_depth: 0,
+            table_depth: 0,
+            environment_styles: vec![],
+            used_environments: vec![],
+            last_was_paragraph: false,
+            last_was_display_math: false,
+        }
+    }
+
     fn blocks(&mut self, blocks: &[Block], forced_align: Option<Align>) {
         for block in blocks {
             self.block(block, forced_align);
@@ -152,6 +158,7 @@ impl Renderer {
     fn block(&mut self, block: &Block, forced_align: Option<Align>) {
         if !matches!(block, Block::Para { .. } | Block::DisplayMath { .. }) {
             self.last_was_paragraph = false;
+            self.last_was_display_math = false;
         }
         match block {
             Block::Heading { level, number, title, anchor, .. } => {
@@ -370,6 +377,15 @@ impl Renderer {
         align: Option<Align>,
         indent: bool,
     ) {
+        if self.last_was_display_math && self.xml.ends_with("</w:p>") {
+            self.xml.truncate(self.xml.len() - "</w:p>".len());
+            self.xml.push_str("<w:r><w:br/></w:r>");
+            self.inlines(inlines, &RunStyle::default());
+            self.xml.push_str("</w:p>");
+            self.last_was_paragraph = true;
+            self.last_was_display_math = false;
+            return;
+        }
         let image_paragraph = contains_image(inlines);
         let in_table = self.table_depth > 0;
         let (align, indent) = paragraph_layout(inlines, align, indent, in_table);
@@ -395,6 +411,7 @@ impl Renderer {
         self.inlines(inlines, &RunStyle::default());
         self.xml.push_str("</w:p>");
         self.last_was_paragraph = true;
+        self.last_was_display_math = false;
     }
 
     fn inlines(&mut self, inlines: &[Inline], style: &RunStyle) {
@@ -721,15 +738,16 @@ impl Renderer {
         tag: Option<&str>,
         anchor: Option<&str>,
     ) {
-        if self.last_was_paragraph && self.xml.ends_with("</w:p>") {
+        let continues_paragraph = self.last_was_paragraph && self.xml.ends_with("</w:p>");
+        if continues_paragraph {
             self.xml.truncate(self.xml.len() - "</w:p>".len());
+            self.xml.push_str("<w:r><w:br/></w:r>");
         } else {
             self.xml.push_str("<w:p><w:pPr>");
             self.xml.push_str(MATH_TABS);
             self.xml.push_str("</w:pPr>");
         }
-        self.xml
-            .push_str("<w:r><w:br/></w:r><w:r><w:tab/></w:r><m:oMath>");
+        self.xml.push_str("<w:r><w:tab/></w:r><m:oMath>");
         let body = omml
             .strip_prefix("<m:oMathPara><m:oMath>")
             .and_then(|s| s.strip_suffix("</m:oMath></m:oMathPara>"))
@@ -761,6 +779,7 @@ impl Renderer {
         }
         self.xml.push_str("</w:p>");
         self.last_was_paragraph = true;
+        self.last_was_display_math = true;
     }
 
     fn table(&mut self, table: &Table) {
@@ -1200,8 +1219,9 @@ fn root_relationships() -> String {
     format!("{}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"{}\" Target=\"word/document.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/><Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties\" Target=\"docProps/app.xml\"/></Relationships>", XML_DECL, REL_OFFICE)
 }
 
-fn styles(environments: &[String]) -> String {
-    let mut xml = format!("{}<w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\" w:eastAsia=\"SimSun\"/><w:sz w:val=\"24\"/><w:szCs w:val=\"24\"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after=\"120\" w:line=\"276\" w:lineRule=\"auto\"/></w:pPr></w:pPrDefault></w:docDefaults>", XML_DECL);
+fn styles(environments: &[String], line_stretch: f64) -> String {
+    let line = (276.0 * line_stretch.max(0.1)).round() as u32;
+    let mut xml = format!("{}<w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\" w:eastAsia=\"SimSun\"/><w:sz w:val=\"24\"/><w:szCs w:val=\"24\"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after=\"120\" w:line=\"{}\" w:lineRule=\"auto\"/></w:pPr></w:pPrDefault></w:docDefaults>", XML_DECL, line);
     xml.push_str("<w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/></w:style><w:style w:type=\"character\" w:styleId=\"Hyperlink\"><w:name w:val=\"Hyperlink\"/><w:rPr><w:color w:val=\"0563C1\"/><w:u w:val=\"single\"/></w:rPr></w:style><w:style w:type=\"character\" w:styleId=\"FootnoteReference\"><w:name w:val=\"footnote reference\"/><w:rPr><w:vertAlign w:val=\"superscript\"/></w:rPr></w:style>");
     xml.push_str("<w:style w:type=\"paragraph\" w:styleId=\"BodyText\"><w:name w:val=\"body text\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"BodyText\"/><w:qFormat/></w:style><w:style w:type=\"paragraph\" w:styleId=\"BodyTextFirstIndent\"><w:name w:val=\"body text first indent\"/><w:basedOn w:val=\"BodyText\"/><w:next w:val=\"BodyText\"/><w:qFormat/><w:pPr><w:ind w:firstLine=\"480\"/></w:pPr></w:style><w:style w:styleId=\"Abstract\" w:type=\"paragraph\"><w:name w:val=\"abstract\"/><w:basedOn w:val=\"BodyText\"/><w:next w:val=\"BodyText\"/></w:style><w:style w:styleId=\"Picture\" w:type=\"paragraph\" w:customStyle=\"1\"><w:name w:val=\"图片\"/><w:basedOn w:val=\"BodyText\"/><w:next w:val=\"BodyText\"/><w:pPr><w:keepNext/><w:jc w:val=\"center\"/><w:ind w:firstLine=\"0\"/></w:pPr></w:style><w:style w:styleId=\"TableText\" w:type=\"paragraph\" w:customStyle=\"1\"><w:name w:val=\"表格正文\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"TableText\"/><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"240\" w:lineRule=\"auto\"/><w:ind w:left=\"0\" w:right=\"0\" w:firstLine=\"0\"/></w:pPr></w:style><w:style w:styleId=\"TableCaption\" w:type=\"paragraph\" w:customStyle=\"1\"><w:name w:val=\"表格题注\"/><w:basedOn w:val=\"Caption\"/><w:next w:val=\"BodyText\"/></w:style>");
     for level in 1..=9 {
@@ -1277,6 +1297,50 @@ mod tests {
     }
 
     #[test]
+    fn display_math_shares_one_paragraph_with_surrounding_text() {
+        let mut doc = Document::new();
+        doc.blocks = vec![
+            Block::Para {
+                inlines: vec![Inline::Text("Before".into())],
+                align: None,
+                indent: false,
+            },
+            Block::DisplayMath {
+                omml: "<m:r><m:t>x</m:t></m:r>".into(),
+                number: Some("1".into()),
+                tag: None,
+                anchor: Some("eq:test".into()),
+            },
+            Block::Para {
+                inlines: vec![Inline::Text("After".into())],
+                align: None,
+                indent: false,
+            },
+        ];
+        let mut renderer = Renderer::new(&doc);
+        renderer.blocks(&doc.blocks, None);
+        let xml = renderer.xml;
+        assert_eq!(xml.matches("<w:p>").count(), 1, "{}", xml);
+        assert_eq!(xml.matches("<w:br/>").count(), 2, "{}", xml);
+        assert!(!xml.contains("</w:p><w:p>"), "{}", xml);
+        let before = xml.find("Before").unwrap();
+        let math = xml.find("<m:oMath>").unwrap();
+        let after = xml.find("After").unwrap();
+        assert!(before < math && math < after, "{}", xml);
+        assert!(xml.contains(" SEQ equation "), "{}", xml);
+    }
+
+    #[test]
+    fn default_line_spacing_uses_the_expanded_tex_stretch() {
+        let styles = styles(&[], 2.0);
+        assert!(
+            styles.contains("w:line=\"552\" w:lineRule=\"auto\""),
+            "{}",
+            styles
+        );
+    }
+
+    #[test]
     fn images_use_centered_picture_style_without_indent() {
         let inlines = vec![Inline::Group(vec![image()])];
         assert_eq!(paragraph_layout(&inlines, None, true, false), (None, false));
@@ -1285,7 +1349,7 @@ mod tests {
             (Some(Align::Left), false)
         );
         assert_eq!(paragraph_style(None, true, false, None, false), "Picture");
-        let styles = styles(&[]);
+        let styles = styles(&[], 1.0);
         assert!(styles.contains("<w:name w:val=\"图片\"/>"));
         assert!(styles.contains("<w:keepNext/><w:jc w:val=\"center\"/>"));
     }
@@ -1312,7 +1376,7 @@ mod tests {
             "Abstract"
         );
         let id = paragraph_style(None, false, false, Some("proof"), true);
-        let styles = styles(&["proof".into()]);
+        let styles = styles(&["proof".into()], 1.0);
         assert!(styles.contains(&format!("w:styleId=\"{}\"", id)));
         assert!(styles.contains("<w:name w:val=\"proof\"/>"));
     }
@@ -1321,7 +1385,7 @@ mod tests {
     fn table_caption_has_distinct_style() {
         assert_eq!(caption_style("figure"), "Caption");
         assert_eq!(caption_style("table"), "TableCaption");
-        assert!(styles(&[]).contains("<w:name w:val=\"表格题注\"/>"));
+        assert!(styles(&[], 1.0).contains("<w:name w:val=\"表格题注\"/>"));
     }
 
     #[test]
