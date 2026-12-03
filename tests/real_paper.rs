@@ -73,5 +73,38 @@ fn compiles_real_paper_with_graphicspath() {
         !document.contains("GeoAggregator \u{a0}"),
         "xspace should not duplicate an explicit nonbreaking space"
     );
+    assert!(
+        !stderr.contains("cannot execute bibliography style"),
+        "tfcad.bst should be executed without the built-in fallback:\n{}",
+        stderr
+    );
+    assert!(
+        document.contains("(Brunsdon, Fotheringham, and Charlton"),
+        "BST author-year labels should also control in-text citations"
+    );
+    assert_eq!(
+        document.matches("w:val=\"Bibliography\"").count(),
+        35,
+        "all cited entries should use the bibliography style"
+    );
+    assert!(
+        !document.contains("<w:t>[1] </w:t>"),
+        "author-year entries must not receive numeric list labels"
+    );
+    assert!(
+        document.contains("Brunsdon, Chris, A.\u{a0}Stewart\u{a0}Fotheringham, and Martin\u{a0}E.\u{a0}Charlton. 1996."),
+        "BST name formatting should preserve the complete author list"
+    );
+    assert!(
+        document.contains(" 28 (4): 281–298. https://doi.org/")
+            && document.contains("10.1111/j.1538-4632.1996.tb00936.x"),
+        "BST volume, issue, pages, and DOI formatting should be retained"
+    );
+    assert!(
+        document.contains(
+            "<w:rPr><w:i/></w:rPr><w:t xml:space=\"preserve\">Geographical Analysis</w:t>"
+        ),
+        "emphasized journal names in BST output should remain italic"
+    );
     fs::remove_file(output).unwrap();
 }
