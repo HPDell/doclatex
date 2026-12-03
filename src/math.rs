@@ -415,6 +415,35 @@ fn delimiter(name: &str) -> Option<&'static str> {
     })
 }
 
+fn is_upright_delimiter_char(c: char) -> bool {
+    matches!(
+        c,
+        '(' | ')'
+            | '['
+            | ']'
+            | '{'
+            | '}'
+            | '|'
+            | '‖'
+            | '⟨'
+            | '⟩'
+            | '⌈'
+            | '⌉'
+            | '⌊'
+            | '⌋'
+            | '⟮'
+            | '⟯'
+            | '⎰'
+            | '⎱'
+            | '/'
+            | '\\'
+    )
+}
+
+fn is_upright_delimiter(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(is_upright_delimiter_char)
+}
+
 fn bigop(name: &str) -> Option<(&'static str, bool)> {
     // (symbol, takes_limits)
     Some(match name {
@@ -773,7 +802,7 @@ impl<'a> MathParser<'a> {
                     let nucleus = Node::Run {
                         text: c.to_string(),
                         bold: self.bold,
-                        nor: false,
+                        nor: is_upright_delimiter_char(c),
                     };
                     nodes.push(self.maybe_scripts(nucleus));
                 }
@@ -839,7 +868,7 @@ impl<'a> MathParser<'a> {
                 nodes.push(Node::Run {
                     text: c.to_string(),
                     bold: self.bold,
-                    nor: false,
+                    nor: is_upright_delimiter_char(c),
                 });
                 nodes
             }
@@ -911,12 +940,12 @@ impl<'a> MathParser<'a> {
         self.preserve_spaces = preserve_spaces;
         let mut nodes = self.parse_group_nodes();
         self.preserve_spaces = saved_spaces;
-        visit_runs(&mut nodes, &mut |_, run_bold, run_nor| {
+        visit_runs(&mut nodes, &mut |text, run_bold, run_nor| {
             if let Some(value) = bold {
                 *run_bold = value;
             }
             if let Some(value) = nor {
-                *run_nor = value;
+                *run_nor = value || is_upright_delimiter(text);
             }
         });
         coalesce_runs(nodes)
@@ -1009,7 +1038,7 @@ impl<'a> MathParser<'a> {
                 nodes.push(Node::Run {
                     text: d,
                     bold: false,
-                    nor: false,
+                    nor: true,
                 });
             }
             "overline" => {
@@ -1153,7 +1182,7 @@ impl<'a> MathParser<'a> {
             "mathstrut" => nodes.push(Node::Phantom(vec![Node::Run {
                 text: "(".into(),
                 bold: false,
-                nor: false,
+                nor: true,
             }])),
             "overset" | "stackrel" => {
                 let limit = self.parse_group_nodes();
@@ -1369,11 +1398,18 @@ impl<'a> MathParser<'a> {
                 } else if let Some(chr) = accent_chr(name) {
                     let e = self.parse_group_nodes();
                     nodes.push(Node::Acc { chr, e });
+                } else if let Some(delimiter) = delimiter(name) {
+                    let nucleus = Node::Run {
+                        text: delimiter.to_string(),
+                        bold: self.bold,
+                        nor: true,
+                    };
+                    nodes.push(self.maybe_scripts(nucleus));
                 } else if let Some(sym) = symbol(name) {
                     let nucleus = Node::Run {
                         text: sym.to_string(),
                         bold: self.bold,
-                        nor: false,
+                        nor: is_upright_delimiter(sym),
                     };
                     nodes.push(self.maybe_scripts(nucleus));
                 } else if name.chars().all(|c| !c.is_ascii_alphabetic()) && name.len() == 1 {
@@ -1381,7 +1417,7 @@ impl<'a> MathParser<'a> {
                     nodes.push(Node::Run {
                         text: name.to_string(),
                         bold: false,
-                        nor: false,
+                        nor: is_upright_delimiter(name),
                     });
                 } else {
                     // unknown: maybe a user macro — expand and splice
@@ -1495,15 +1531,10 @@ impl<'a> MathParser<'a> {
                 self.splice_tokens(vec![token]);
             }
             _ => {
-                // unknown math symbol: warn once, render its name
                 if self.st.warned_undefined.insert(format!("math:{}", name)) {
-                    self.st.warn(format!("unknown math command \\{}", name));
+                    self.st
+                        .warn(format!("unsupported math command \\{}; discarded", name));
                 }
-                nodes.push(Node::Run {
-                    text: name.to_string(),
-                    bold: false,
-                    nor: true,
-                });
             }
         }
     }
@@ -2304,6 +2335,23 @@ mod tests {
     }
 
     #[test]
+    fn delimiters_stay_upright_in_italic_groups() {
+        let mut st = State::new();
+        let s = omml(&mut st, r"(x)+\mathit{[y]}+\langle z\rangle");
+        for delimiter in ["(", ")", "[", "]", "⟨", "⟩"] {
+            assert!(
+                s.contains(&format!(
+                    "<m:r><m:rPr><m:nor/></m:rPr><m:t xml:space=\"preserve\">{}</m:t></m:r>",
+                    delimiter
+                )),
+                "delimiter {} should be upright: {}",
+                delimiter,
+                s
+            );
+        }
+    }
+
+    #[test]
     fn greek_and_text() {
         let mut st = State::new();
         let s = omml(&mut st, r"\alpha + \mathbb{R}");
@@ -2396,6 +2444,18 @@ mod tests {
             s
         );
         assert!(!s.contains("alpha") && !s.contains("frac"), "{}", s);
+    }
+
+    #[test]
+    fn unknown_math_commands_are_discarded_instead_of_displayed() {
+        let mut st = State::new();
+        let s = omml(&mut st, r"x+\notarealmath+y");
+        assert!(s.contains("x") && s.contains("y"), "{}", s);
+        assert!(!s.contains("notarealmath"), "{}", s);
+        assert!(st
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("notarealmath") && warning.contains("discarded")));
     }
 
     #[test]
