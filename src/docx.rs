@@ -297,7 +297,9 @@ impl Renderer {
                 for item in items {
                     self.xml.push_str("<w:p><w:pPr><w:pStyle w:val=\"Bibliography\"/></w:pPr>");
                     self.bookmark_start(&format!("bibitem-{}", item.key));
-                    self.text_run(&format!("{} ", item.label), &RunStyle::default());
+                    if !item.label.is_empty() {
+                        self.text_run(&format!("{} ", item.label), &RunStyle::default());
+                    }
                     self.inlines(&item.content, &RunStyle::default());
                     self.bookmark_end();
                     self.xml.push_str("</w:p>");

@@ -1659,12 +1659,10 @@ impl<'a> Parser<'a> {
         let (text, links) = self.bib.render_cite(keys, textual);
         let final_text = match cmd {
             "citeauthor" => {
-                let mut v = vec![];
-                for k in keys {
-                    if let Some(e) = self.bib.entries.get(k) {
-                        v.push(crate::bib::short_authors_pub(e));
-                    }
-                }
+                let v: Vec<String> = keys
+                    .iter()
+                    .filter_map(|key| self.bib.citation_author(key))
+                    .collect();
                 if v.is_empty() {
                     text
                 } else {
@@ -1672,16 +1670,33 @@ impl<'a> Parser<'a> {
                 }
             }
             "citeyear" | "citeyearpar" => {
-                let mut v = vec![];
-                for k in keys {
-                    if let Some(e) = self.bib.entries.get(k) {
-                        v.push(crate::bib::year_of_pub(e));
-                    }
+                let v: Vec<String> = keys
+                    .iter()
+                    .filter_map(|key| self.bib.citation_year(key))
+                    .collect();
+                if v.is_empty() {
+                    text
+                } else if cmd == "citeyearpar" {
+                    format!("({})", v.join(", "))
+                } else {
+                    v.join(", ")
                 }
+            }
+            "citealt" | "citealp" if self.bib.bst_active && self.bib.bst_author_year => {
+                let v: Vec<String> = keys
+                    .iter()
+                    .filter_map(|key| {
+                        Some(format!(
+                            "{} {}",
+                            self.bib.citation_author(key)?,
+                            self.bib.citation_year(key)?
+                        ))
+                    })
+                    .collect();
                 if v.is_empty() {
                     text
                 } else {
-                    v.join(", ")
+                    v.join("; ")
                 }
             }
             _ => text,
@@ -2926,7 +2941,11 @@ impl<'a> Parser<'a> {
                     }
                     items.push(BibItem {
                         key,
-                        label: lab,
+                        label: if self.bib.style.is_author_year() || self.bib.bst_author_year {
+                            String::new()
+                        } else {
+                            lab
+                        },
                         content,
                     });
                 }

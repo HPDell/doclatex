@@ -2,7 +2,7 @@
 //! rendering in several styles (plain/unsrt/alpha/abbrv, IEEE-like numeric,
 //! and author-year for natbib).
 
-use crate::model::{BibItem, Inline};
+use crate::model::{BibItem, FontFamily, Inline};
 use crate::progress::Progress;
 use std::collections::HashMap;
 
@@ -35,6 +35,10 @@ impl BibStyle {
             BibStyle::Plain | BibStyle::Unsrt | BibStyle::Abbrv | BibStyle::Ieeetr
         )
     }
+
+    pub fn is_author_year(&self) -> bool {
+        matches!(self, BibStyle::Apalike | BibStyle::Authoryear)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -63,6 +67,9 @@ pub struct BibState {
     pub entries: HashMap<String, BibEntry>,
     pub items: Vec<BibItemFull>,
     pub progress: Option<Progress>,
+    pub bst_active: bool,
+    pub bst_author_year: bool,
+    pub warnings: Vec<String>,
 }
 
 impl BibState {
@@ -76,6 +83,9 @@ impl BibState {
             entries: HashMap::new(),
             items: vec![],
             progress: None,
+            bst_active: false,
+            bst_author_year: false,
+            warnings: vec![],
         }
     }
 
@@ -139,6 +149,50 @@ impl BibState {
         for k in &self.cited {
             if self.entries.contains_key(k) && !keys.contains(k) {
                 keys.push(k.clone());
+            }
+        }
+
+        self.bst_active = false;
+        self.bst_author_year = false;
+        if let Some(style_path) = find_bst_file(&self.style_name, jobname_dir) {
+            let selected: Vec<BibEntry> = keys
+                .iter()
+                .filter_map(|key| self.entries.get(key).cloned())
+                .collect();
+            match crate::bst::execute_file(&style_path, &selected) {
+                Ok(output) => {
+                    self.bst_active = true;
+                    self.bst_author_year = output.author_year;
+                    self.warnings.extend(output.warnings);
+                    self.items = output
+                        .items
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, item)| {
+                            let clean_label = item.label.as_deref().map(clean_text);
+                            let label = if output.author_year {
+                                clean_label.clone().unwrap_or_else(|| "[?]".into())
+                            } else if let Some(label) = clean_label {
+                                format!("[{}]", label.trim_matches(['[', ']']))
+                            } else {
+                                format!("[{}]", index + 1)
+                            };
+                            BibItemFull {
+                                key: item.key.clone(),
+                                label,
+                                number: index + 1,
+                                content: bbl_inlines(&item.source),
+                                anchor: format!("bibitem-{}", sanitize_anchor(&item.key)),
+                            }
+                        })
+                        .collect();
+                    return;
+                }
+                Err(error) => self.warnings.push(format!(
+                    "cannot execute bibliography style {}: {}; using built-in fallback",
+                    style_path.display(),
+                    error
+                )),
             }
         }
 
@@ -217,6 +271,28 @@ impl BibState {
             .map(|i| i.label.clone())
     }
 
+    pub fn citation_author(&self, key: &str) -> Option<String> {
+        if self.bst_active && self.bst_author_year {
+            if let Some(label) = self.label_of(key) {
+                if let Some((authors, _)) = crate::bst::author_year_parts(&label) {
+                    return Some(authors.trim().to_string());
+                }
+            }
+        }
+        self.entries.get(key).map(short_authors)
+    }
+
+    pub fn citation_year(&self, key: &str) -> Option<String> {
+        if self.bst_active && self.bst_author_year {
+            if let Some(label) = self.label_of(key) {
+                if let Some((_, year)) = crate::bst::author_year_parts(&label) {
+                    return Some(year.to_string());
+                }
+            }
+        }
+        self.entries.get(key).map(year_of)
+    }
+
     /// Render a \cite for keys: "[1,2]" numeric / "[ABC04]" / "(Author, 2024)".
     /// Returns (text, links).
     pub fn render_cite(&self, keys: &[String], textual: bool) -> (String, Vec<(String, String)>) {
@@ -233,6 +309,28 @@ impl BibState {
         }
         if valid.is_empty() {
             return ("[?]".to_string(), links);
+        }
+        if self.bst_active && self.bst_author_year {
+            let mut rendered = vec![];
+            for key in &valid {
+                let Some(item) = self.items.iter().find(|item| item.key == *key) else {
+                    continue;
+                };
+                if let Some((authors, year)) = crate::bst::author_year_parts(&item.label) {
+                    rendered.push(if textual {
+                        format!("{} ({})", authors.trim(), year)
+                    } else {
+                        format!("{}, {}", authors.trim(), year)
+                    });
+                } else {
+                    rendered.push(item.label.clone());
+                }
+            }
+            return if textual {
+                (rendered.join("; "), links)
+            } else {
+                (format!("({})", rendered.join("; ")), links)
+            };
         }
         if self.style.is_numeric() {
             let mut nums: Vec<usize> = valid.iter().filter_map(|k| self.number_of(k)).collect();
@@ -263,11 +361,46 @@ impl BibState {
             .iter()
             .map(|i| BibItem {
                 key: i.key.clone(),
-                label: i.label.clone(),
+                label: if (self.bst_active && self.bst_author_year)
+                    || (!self.bst_active && self.style.is_author_year())
+                {
+                    String::new()
+                } else {
+                    i.label.clone()
+                },
                 content: i.content.clone(),
             })
             .collect()
     }
+}
+
+fn find_bst_file(style: &str, job_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let style = style.trim();
+    if style.is_empty() {
+        return None;
+    }
+    let relative = std::path::Path::new(style);
+    let mut candidates = vec![];
+    if relative.is_absolute() {
+        candidates.push(relative.to_path_buf());
+    } else {
+        candidates.push(job_dir.join(relative));
+        if let Some(paths) = std::env::var_os("BSTINPUTS") {
+            for directory in std::env::split_paths(&paths) {
+                candidates.push(directory.join(relative));
+            }
+        }
+    }
+    let mut expanded = vec![];
+    for candidate in candidates {
+        if candidate.extension().is_some() {
+            expanded.push(candidate);
+        } else {
+            expanded.push(candidate.with_extension("bst"));
+            expanded.push(candidate);
+        }
+    }
+    expanded.into_iter().find(|path| path.is_file())
 }
 
 pub fn sanitize_anchor(s: &str) -> String {
@@ -866,6 +999,355 @@ fn alpha_label(e: &BibEntry) -> String {
 
 fn author_year_label(e: &BibEntry) -> String {
     format!("{} ({})", short_authors(e), year_of(e))
+}
+
+fn bbl_inlines(source: &str) -> Vec<Inline> {
+    BblInlineParser::new(source).parse_scope(false, false, false)
+}
+
+struct BblInlineParser {
+    chars: Vec<char>,
+    pos: usize,
+}
+
+impl BblInlineParser {
+    fn new(source: &str) -> Self {
+        Self {
+            chars: source.chars().collect(),
+            pos: 0,
+        }
+    }
+
+    fn parse_scope(
+        &mut self,
+        stop_at_group_end: bool,
+        mut italic: bool,
+        mut bold: bool,
+    ) -> Vec<Inline> {
+        let mut out = vec![];
+        let mut buf = String::new();
+        while self.pos < self.chars.len() {
+            let character = self.chars[self.pos];
+            match character {
+                '}' if stop_at_group_end => {
+                    self.pos += 1;
+                    break;
+                }
+                '{' => {
+                    flush_bbl_text(&mut out, &mut buf, italic, bold);
+                    self.pos += 1;
+                    out.extend(self.parse_scope(true, italic, bold));
+                }
+                '\\' => {
+                    flush_bbl_text(&mut out, &mut buf, italic, bold);
+                    self.pos += 1;
+                    let name = self.read_control_name();
+                    match name.as_str() {
+                        "emph" | "textit" | "em" if name != "em" => {
+                            if let Some(raw) = self.read_raw_group() {
+                                let inner =
+                                    BblInlineParser::new(&raw).parse_scope(false, false, false);
+                                out.push(style_bbl_inlines(inner, true, bold));
+                            }
+                        }
+                        "textbf" => {
+                            if let Some(raw) = self.read_raw_group() {
+                                let inner =
+                                    BblInlineParser::new(&raw).parse_scope(false, false, false);
+                                out.push(style_bbl_inlines(inner, italic, true));
+                            }
+                        }
+                        "texttt" => {
+                            if let Some(raw) = self.read_raw_group() {
+                                let inner =
+                                    BblInlineParser::new(&raw).parse_scope(false, false, false);
+                                out.push(Inline::Family(FontFamily::Tt, inner));
+                            }
+                        }
+                        "url" | "path" | "nolinkurl" => {
+                            if let Some(raw) = self.read_raw_group() {
+                                let url = clean_text(&raw);
+                                out.push(Inline::Link {
+                                    url: url.clone(),
+                                    content: vec![Inline::Family(
+                                        FontFamily::Tt,
+                                        vec![Inline::Text(url)],
+                                    )],
+                                    external: true,
+                                });
+                            }
+                        }
+                        "href" => {
+                            let url = self.read_raw_group().map(|url| clean_text(&url));
+                            if let Some(raw) = self.read_raw_group() {
+                                let inner =
+                                    BblInlineParser::new(&raw).parse_scope(false, false, false);
+                                if let Some(url) = url {
+                                    out.push(Inline::Link {
+                                        url,
+                                        content: inner,
+                                        external: true,
+                                    });
+                                } else {
+                                    out.extend(inner);
+                                }
+                            }
+                        }
+                        "enquote" => {
+                            if let Some(raw) = self.read_raw_group() {
+                                buf.push('“');
+                                buf.push_str(&crate::model::inlines_to_text(
+                                    &BblInlineParser::new(&raw).parse_scope(false, false, false),
+                                ));
+                                buf.push('”');
+                            }
+                        }
+                        "natexlab" | "normalfont" | "textrm" | "textup" | "relax" => {
+                            if matches!(self.chars.get(self.pos), Some('{')) {
+                                if let Some(raw) = self.read_raw_group() {
+                                    out.extend(
+                                        BblInlineParser::new(&raw).parse_scope(false, false, false),
+                                    );
+                                }
+                            }
+                        }
+                        "em" | "it" | "itshape" => {
+                            italic = true;
+                        }
+                        "bf" | "bfseries" => bold = true,
+                        "rm" | "rmfamily" | "upshape" => {
+                            italic = false;
+                            bold = false;
+                        }
+                        "newblock" => buf.push(' '),
+                        "'" | "`" | "\"" | "^" | "~" | "=" | "." | "c" | "v" | "H" | "r" | "k"
+                        | "d" | "b" | "u" => {
+                            let base = self.read_accent_base();
+                            buf.push_str(&bbl_accent(&name, &base));
+                        }
+                        "&" | "%" | "#" | "_" | "{" | "}" => buf.push_str(&name),
+                        " " | "@" => buf.push(' '),
+                        "LaTeX" => buf.push_str("LaTeX"),
+                        "TeX" => buf.push_str("TeX"),
+                        _ => {}
+                    }
+                }
+                '~' => {
+                    buf.push('\u{00a0}');
+                    self.pos += 1;
+                }
+                '`' => {
+                    self.pos += 1;
+                    if matches!(self.chars.get(self.pos), Some('`')) {
+                        self.pos += 1;
+                        buf.push('“');
+                    } else {
+                        buf.push('‘');
+                    }
+                }
+                '\'' => {
+                    self.pos += 1;
+                    if matches!(self.chars.get(self.pos), Some('\'')) {
+                        self.pos += 1;
+                        buf.push('”');
+                    } else {
+                        buf.push('’');
+                    }
+                }
+                '-' => {
+                    self.pos += 1;
+                    if matches!(self.chars.get(self.pos), Some('-')) {
+                        self.pos += 1;
+                        if matches!(self.chars.get(self.pos), Some('-')) {
+                            self.pos += 1;
+                            buf.push('—');
+                        } else {
+                            buf.push('–');
+                        }
+                    } else {
+                        buf.push('-');
+                    }
+                }
+                '$' => self.pos += 1,
+                c if c.is_whitespace() => {
+                    self.pos += 1;
+                    if !buf.ends_with(' ') && (!buf.is_empty() || !out.is_empty()) {
+                        buf.push(' ');
+                    }
+                }
+                c => {
+                    buf.push(c);
+                    self.pos += 1;
+                }
+            }
+        }
+        flush_bbl_text(&mut out, &mut buf, italic, bold);
+        out
+    }
+
+    fn read_control_name(&mut self) -> String {
+        let mut name = String::new();
+        while self
+            .chars
+            .get(self.pos)
+            .is_some_and(|c| c.is_ascii_alphabetic())
+        {
+            name.push(self.chars[self.pos]);
+            self.pos += 1;
+        }
+        if name.is_empty() && self.pos < self.chars.len() {
+            name.push(self.chars[self.pos]);
+            self.pos += 1;
+        }
+        name
+    }
+
+    fn read_raw_group(&mut self) -> Option<String> {
+        while self.chars.get(self.pos).is_some_and(|c| c.is_whitespace()) {
+            self.pos += 1;
+        }
+        if self.chars.get(self.pos) != Some(&'{') {
+            return None;
+        }
+        self.pos += 1;
+        let start = self.pos;
+        let mut depth = 1;
+        while self.pos < self.chars.len() {
+            match self.chars[self.pos] {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let value = self.chars[start..self.pos].iter().collect();
+                        self.pos += 1;
+                        return Some(value);
+                    }
+                }
+                _ => {}
+            }
+            self.pos += 1;
+        }
+        None
+    }
+
+    fn read_accent_base(&mut self) -> String {
+        if let Some(raw) = self.read_raw_group() {
+            return raw;
+        }
+        if self.pos < self.chars.len() {
+            let character = self.chars[self.pos];
+            self.pos += 1;
+            character.to_string()
+        } else {
+            String::new()
+        }
+    }
+}
+
+fn flush_bbl_text(out: &mut Vec<Inline>, buf: &mut String, italic: bool, bold: bool) {
+    if buf.is_empty() {
+        return;
+    }
+    let text = Inline::Text(std::mem::take(buf));
+    out.push(match (italic, bold) {
+        (true, true) => Inline::BoldItalic(vec![text]),
+        (true, false) => Inline::Italic(vec![text]),
+        (false, true) => Inline::Bold(vec![text]),
+        (false, false) => text,
+    });
+}
+
+fn style_bbl_inlines(content: Vec<Inline>, italic: bool, bold: bool) -> Inline {
+    match (italic, bold) {
+        (true, true) => Inline::BoldItalic(content),
+        (true, false) => Inline::Italic(content),
+        (false, true) => Inline::Bold(content),
+        (false, false) => Inline::Group(content),
+    }
+}
+
+fn bbl_accent(accent: &str, base: &str) -> String {
+    let base = clean_text(base);
+    let mut chars = base.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let composed = match (accent, first) {
+        ("'", 'a') => Some('á'),
+        ("'", 'e') => Some('é'),
+        ("'", 'i') => Some('í'),
+        ("'", 'o') => Some('ó'),
+        ("'", 'u') => Some('ú'),
+        ("'", 'y') => Some('ý'),
+        ("'", 'A') => Some('Á'),
+        ("'", 'E') => Some('É'),
+        ("'", 'I') => Some('Í'),
+        ("'", 'O') => Some('Ó'),
+        ("'", 'U') => Some('Ú'),
+        ("`", 'a') => Some('à'),
+        ("`", 'e') => Some('è'),
+        ("`", 'i') => Some('ì'),
+        ("`", 'o') => Some('ò'),
+        ("`", 'u') => Some('ù'),
+        ("\"", 'a') => Some('ä'),
+        ("\"", 'e') => Some('ë'),
+        ("\"", 'i') => Some('ï'),
+        ("\"", 'o') => Some('ö'),
+        ("\"", 'u') => Some('ü'),
+        ("\"", 'y') => Some('ÿ'),
+        ("\"", 'A') => Some('Ä'),
+        ("\"", 'O') => Some('Ö'),
+        ("\"", 'U') => Some('Ü'),
+        ("^", 'a') => Some('â'),
+        ("^", 'e') => Some('ê'),
+        ("^", 'i') => Some('î'),
+        ("^", 'o') => Some('ô'),
+        ("^", 'u') => Some('û'),
+        ("~", 'a') => Some('ã'),
+        ("~", 'n') => Some('ñ'),
+        ("~", 'o') => Some('õ'),
+        ("~", 'A') => Some('Ã'),
+        ("~", 'N') => Some('Ñ'),
+        ("~", 'O') => Some('Õ'),
+        ("c", 'c') => Some('ç'),
+        ("c", 'C') => Some('Ç'),
+        ("v", 'c') => Some('č'),
+        ("v", 's') => Some('š'),
+        ("v", 'z') => Some('ž'),
+        ("v", 'C') => Some('Č'),
+        ("v", 'S') => Some('Š'),
+        ("v", 'Z') => Some('Ž'),
+        ("r", 'a') => Some('å'),
+        ("r", 'A') => Some('Å'),
+        _ => None,
+    };
+    let mut output = String::new();
+    if let Some(character) = composed {
+        output.push(character);
+    } else {
+        output.push(first);
+        let mark = match accent {
+            "'" => '\u{0301}',
+            "`" => '\u{0300}',
+            "\"" => '\u{0308}',
+            "^" => '\u{0302}',
+            "~" => '\u{0303}',
+            "=" => '\u{0304}',
+            "." => '\u{0307}',
+            "u" => '\u{0306}',
+            "v" => '\u{030c}',
+            "H" => '\u{030b}',
+            "c" => '\u{0327}',
+            "d" => '\u{0323}',
+            "b" => '\u{0331}',
+            "r" => '\u{030a}',
+            "k" => '\u{0328}',
+            _ => return base,
+        };
+        output.push(mark);
+    }
+    output.extend(chars);
+    output
 }
 
 fn format_entry(e: &BibEntry, style: BibStyle) -> Vec<Inline> {

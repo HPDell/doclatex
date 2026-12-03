@@ -1,5 +1,6 @@
 mod aux;
 mod bib;
+mod bst;
 mod docx;
 mod engine;
 mod math;
@@ -111,7 +112,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     progress.begin("pass 2: parsing document", second_tokens.len(), "tokens");
     let mut second_bib = first_bib;
-    let second = parse::parse_document(&mut second_state, second_tokens, &aux, &mut second_bib);
+    let mut second = parse::parse_document(&mut second_state, second_tokens, &aux, &mut second_bib);
     progress.finish();
     progress.begin(
         "pass 2: resolving bibliography",
@@ -119,6 +120,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         "files",
     );
     second_bib.resolve(Path::new("."));
+    second.doc.warnings.extend(second_bib.warnings.clone());
     AuxData::write(
         &aux_path,
         &second.doc.labels,
