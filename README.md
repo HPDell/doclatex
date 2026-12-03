@@ -70,14 +70,15 @@ Class and package support is semantic but partial: recognizing a package name do
 
 ### Bibliographies and citations
 
-- Direct parsing of `.bib` files; no external BibTeX installation is required.
+- Direct parsing of `.bib` files and execution of `\bibliographystyle` programs from local `.bst` files; no external BibTeX installation is required. Style lookup also searches `BSTINPUTS`.
 - Multiple bibliography files, multiple citation keys, citation-ordering/compression behavior, and `\nocite{*}`.
 - `\cite`, `\citet`, `\citep`, `\citealt`, `\citealp`, `\citeauthor`, `\citeyear`, `\citeyearpar`, and `\citeonline`, including prenote/postnote optional arguments where applicable.
-- Numeric, alphabetic, IEEE-like, and author-year output for recognized `plain`, `unsrt`, `alpha`, `abbrv`, `ieeetr`/`IEEEtran`, `apalike`, and related styles.
+- Entry ordering, author formatting, citation labels, and bibliography text controlled by the loaded `.bst` program, with matching in-text author-year citations.
+- Built-in numeric, alphabetic, IEEE-like, and author-year fallbacks for recognized `plain`, `unsrt`, `alpha`, `abbrv`, `ieeetr`/`IEEEtran`, `apalike`, and related styles when a `.bst` file is unavailable or cannot be executed.
 - Manually written `thebibliography` environments and `\bibitem` entries, with entries and numbering preserved across the second compilation pass.
 - Bibliography entries with internal links from citations.
 
-The bibliography formatter is intentionally smaller than BibTeX's `.bst` language and does not reproduce every journal style.
+The `.bst` interpreter supports the core stack language, entry iteration and sorting, name formatting, and common string operations. It is not a complete BibTeX implementation; unsupported styles produce a warning and use the built-in fallback.
 
 ### Acronyms and glossaries
 
@@ -163,11 +164,11 @@ This is especially relevant for the table of contents, page references, equation
 ## Not yet supported or only partially supported
 
 - **Complete TeX compatibility:** Delimited macro corner cases, the full TeX programming model, every category-code/primitive behavior, and arbitrary third-party packages are not guaranteed to work.
-- **Exact class/package reproduction:** DocLaTeX does not execute a full TeX installation or arbitrary `.bst` files. Page geometry, font selection, headers/footers, spacing, and class-specific layout are only partially reproduced.
+- **Exact class/package reproduction:** DocLaTeX does not execute a full TeX installation. Page geometry, font selection, headers/footers, spacing, and class-specific layout are only partially reproduced.
 - **TeX-quality pagination:** Floats are emitted in their source positions rather than managed by TeX's float placement algorithm. Placement options are accepted but do not control Word pagination. Line breaking, hyphenation, widow/orphan control, and page optimization are left largely to the editor.
 - **Graphics beyond basic images:** `tikzpicture` content is explicitly skipped. PGFPlots, TeX drawing code, EPS images, and conversion of arbitrary graphical environments are not currently rendered.
 - **Lists and indexes:** `\listoffigures` and `\listoftables` are skipped. General index generation and `makeindex`/`xindy` processing are not implemented.
-- **Full bibliography engines:** `biblatex`, Biber, CSL styles, and arbitrary BibTeX `.bst` programs are unsupported. Complex BibTeX field formatting may differ from TeX output.
+- **Full bibliography engines:** `biblatex`, Biber, and CSL styles are unsupported. The `.bst` interpreter covers core BibTeX operations but not every program or edge case; execution failures fall back to a built-in style with a warning, and complex field formatting may differ from TeX output.
 - **Full glossary styles:** Glossary entries are generated directly, without external indexing tools; advanced sorting, hierarchy, and custom glossary styles are not fully implemented.
 - **Every math construct:** The OMML converter covers common scholarly notation, but uncommon symbols, complex alignment, custom spacing, and package-specific math commands may be missing or rendered differently.
 - **Advanced tables and floats:** `longtable`, complex multi-page tables, subfloat layouts, and all `array`/package extensions are not fully reproduced.
@@ -177,20 +178,20 @@ Unsupported control sequences are generally discarded with a warning, while read
 
 ## Development
 
-Run the 80 unit tests and formatting check from the repository root:
+Run the 82 unit tests and formatting check from the repository root:
 
 ```sh
 cargo test
 cargo fmt --check
 ```
 
-When the local real-paper fixture is available under `target/release/test`, also run its ignored end-to-end test. This compiles `main.tex`, checks that `\graphicspath{{figures/}}` resolves all eight PDF figures, and verifies the resulting DOCX media entries:
+When the local real-paper fixture is available under `target/release/test`, also run its ignored end-to-end test. This compiles `main.tex`, checks that `\graphicspath{{figures/}}` resolves all eight PDF figures, and verifies the `tfcad.bst` citations and bibliography in the resulting DOCX:
 
 ```sh
 cargo test --test real_paper -- --ignored
 ```
 
-The implementation is a single Rust binary crate. Its main stages are `token.rs` (lexing), `engine.rs` (macro expansion and class/package loading), `parse.rs` (document semantics), `math.rs` (OMML), `bib.rs` (bibliographies), `aux.rs` (two-pass data), and `docx.rs` (OOXML/DOCX output).
+The implementation is a single Rust binary crate. Its main stages are `token.rs` (lexing), `engine.rs` (macro expansion and class/package loading), `parse.rs` (document semantics), `math.rs` (OMML), `bib.rs` (bibliographies and style fallback), `bst.rs` (BibTeX style interpreter), `aux.rs` (two-pass data), and `docx.rs` (OOXML/DOCX output).
 
 The checked-in `.docx` examples are illustrative outputs, not golden files compared by the test suite.
 

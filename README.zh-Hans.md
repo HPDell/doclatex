@@ -70,14 +70,15 @@ DocLaTeX 是一个实验性的 Rust 命令行工具，可将面向学术写作�
 
 ### 参考文献与引文
 
-- 直接解析 `.bib` 文件，无需安装外部 BibTeX。
+- 直接解析 `.bib` 文件，并执行 `\bibliographystyle` 指定的本地 `.bst` 样式程序，无需安装外部 BibTeX；样式查找也支持 `BSTINPUTS`。
 - 支持多个参考文献文件、一条命令中的多个引用键、引用排序/压缩行为以及 `\nocite{*}`。
 - 支持 `\cite`、`\citet`、`\citep`、`\citealt`、`\citealp`、`\citeauthor`、`\citeyear`、`\citeyearpar` 和 `\citeonline`，并在适用时支持前置注/后置注可选参数。
-- 对识别到的 `plain`、`unsrt`、`alpha`、`abbrv`、`ieeetr`/`IEEEtran`、`apalike` 及相关样式，生成数字型、字母型、IEEE 风格或作者—年份型输出。
+- 由加载的 `.bst` 程序控制条目排序、作者格式、引用标签和参考文献正文，正文中的作者—年份引用使用相同标签。
+- 当 `.bst` 文件不存在或无法执行时，对识别到的 `plain`、`unsrt`、`alpha`、`abbrv`、`ieeetr`/`IEEEtran`、`apalike` 及相关样式，回退为内置的数字型、字母型、IEEE 风格或作者—年份型输出。
 - 支持手写的 `thebibliography` 环境和 `\bibitem` 条目，并在第二遍编译时保留条目和编号。
 - 支持从引文跳转到对应参考文献条目的内部链接。
 
-这里的参考文献格式化器比 BibTeX 的 `.bst` 语言更精简，无法复现所有期刊样式。
+`.bst` 解释器支持核心栈语言、条目遍历和排序、姓名格式化以及常用字符串操作，但并非完整的 BibTeX 实现；遇到不支持的样式时会发出警告并回退到内置格式。
 
 ### 缩写与术语表
 
@@ -163,11 +164,11 @@ cargo run -- "$tmpdir/demo.tex" --output "$tmpdir/result.docx"
 ## 尚未支持或仅部分支持的特性
 
 - **完整 TeX 兼容性：** 不保证支持复杂的定界宏场景、完整 TeX 编程模型、所有类别码/原语行为以及任意第三方宏包。
-- **完整复刻文档类/宏包：** 不执行完整 TeX 安装中的代码或任意 `.bst` 文件。页面几何、字体选择、页眉页脚、间距和文档类专有版式只能部分复现。
+- **完整复刻文档类/宏包：** 不执行完整 TeX 安装中的代码。页面几何、字体选择、页眉页脚、间距和文档类专有版式只能部分复现。
 - **TeX 级别的分页：** 浮动体按源码位置输出，不使用 TeX 的浮动体放置算法。浮动位置参数可以被接受，但不会控制 Word 分页。断行、断字、孤行/寡行控制和页面优化主要交给编辑器处理。
 - **基础位图/矢量图以外的图形：** `tikzpicture` 内容会被明确跳过。目前不渲染 PGFPlots、TeX 绘图代码、EPS 图片和任意图形环境。
 - **列表与索引：** `\listoffigures` 和 `\listoftables` 会被跳过。尚未实现通用索引生成以及 `makeindex`/`xindy` 处理。
-- **完整参考文献引擎：** 不支持 `biblatex`、Biber、CSL 样式和任意 BibTeX `.bst` 程序。复杂 BibTeX 字段格式可能与 TeX 输出不同。
+- **完整参考文献引擎：** 不支持 `biblatex`、Biber 和 CSL 样式。`.bst` 解释器覆盖核心 BibTeX 操作，但不支持所有程序或边界情况；执行失败时会警告并回退到内置样式，复杂字段格式可能与 TeX 输出不同。
 - **完整术语表样式：** 术语条目由程序直接生成，不依赖外部索引工具；高级排序、层级和自定义术语表样式尚未完整实现。
 - **所有数学结构：** OMML 转换器涵盖常见学术记法，但罕见符号、复杂对齐、自定义间距和宏包专有数学命令可能缺失或呈现不同。
 - **高级表格与浮动体：** 尚未完整复现 `longtable`、复杂跨页表格、子浮动体布局以及全部 `array`/宏包扩展。
@@ -177,20 +178,20 @@ cargo run -- "$tmpdir/demo.tex" --output "$tmpdir/result.docx"
 
 ## 开发
 
-在仓库根目录运行 80 项单元测试和格式检查：
+在仓库根目录运行 82 项单元测试和格式检查：
 
 ```sh
 cargo test
 cargo fmt --check
 ```
 
-如果 `target/release/test` 下已有本地真实论文案例，还应显式运行其端到端测试。该测试会编译 `main.tex`，检查 `\graphicspath{{figures/}}` 能否解析全部 8 张 PDF 图片，并验证生成 DOCX 中的媒体条目：
+如果 `target/release/test` 下已有本地真实论文案例，还应显式运行其端到端测试。该测试会编译 `main.tex`，检查 `\graphicspath{{figures/}}` 能否解析全部 8 张 PDF 图片，并验证生成 DOCX 中由 `tfcad.bst` 控制的引文和参考文献：
 
 ```sh
 cargo test --test real_paper -- --ignored
 ```
 
-项目采用单一 Rust 二进制 crate。主要阶段包括 `token.rs`（词法分析）、`engine.rs`（宏展开及文档类/宏包加载）、`parse.rs`（文档语义）、`math.rs`（OMML）、`bib.rs`（参考文献）、`aux.rs`（两遍编译数据）和 `docx.rs`（OOXML/DOCX 输出）。
+项目采用单一 Rust 二进制 crate。主要阶段包括 `token.rs`（词法分析）、`engine.rs`（宏展开及文档类/宏包加载）、`parse.rs`（文档语义）、`math.rs`（OMML）、`bib.rs`（参考文献及样式回退）、`bst.rs`（BibTeX 样式解释器）、`aux.rs`（两遍编译数据）和 `docx.rs`（OOXML/DOCX 输出）。
 
 仓库中已提交的 `.docx` 示例仅用于展示，并不是测试套件进行比较的黄金文件。
 

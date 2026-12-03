@@ -28,7 +28,8 @@ All Rust code is under `src/` and is wired together as private modules of the bi
 - `src/math.rs`: LaTeX math parser and direct emission of Office Math Markup Language (OMML) strings. It covers constructs including fractions, radicals, scripts, operators, delimiters, accents, matrices, cases, aligned rows, and user macros in math. Structural commands map directly to OMML elements; alphabets, styles, `\mathchoice`, and similar commands recursively apply their semantics to parsed math nodes.
 - `src/model.rs`: the intermediate representation shared by parsing and output. `Document` contains `Block` values; paragraphs and other containers contain `Inline` values. Math is already OMML at this layer. Labels and warnings are also carried here.
 - `src/aux.rs`: reading and writing the project-specific `.aux` representation for labels, citations, bibliography files, and bibliography style.
-- `src/bib.rs`: internal BibTeX-file parser, citation ordering and compression, label generation, and entry formatting for numeric, alpha, and author-year styles. It also supports manually written `thebibliography` content through the parser.
+- `src/bib.rs`: internal BibTeX-file parser, citation ordering and compression, label generation, and entry formatting for numeric, alpha, and author-year styles. It resolves `\bibliographystyle` files and also supports manually written `thebibliography` content through the parser.
+- `src/bst.rs`: bounded interpreter for BibTeX bibliography-style stack programs. It executes local `.bst` files to control entry sorting, names, citation labels, and formatted `.bbl` content, with warnings and built-in fallback handled by `bib.rs`.
 - `src/docx.rs`: OOXML string generation and ZIP packaging. It writes the document, relationships, styles, numbering, footnotes, settings, properties, content types, and media parts. Cross-references, equation sequence numbers, and the table of contents use Word fields with cached text.
 
 Unit tests are inline `#[cfg(test)]` modules in the source files. `tests/real_paper.rs` contains an ignored end-to-end test for the locally available `target/release/test/main.tex` paper and its assets; it verifies that `\graphicspath{{figures/}}` resolves all eight referenced PDF figures.
@@ -90,7 +91,7 @@ File lookup is path-sensitive:
 
 - The root input's directory becomes the process working directory.
 - Nested `\input`, package, and class lookup considers the current source file's directory, the working directory, and colon-separated directories in `TEXINPUTS`.
-- Graphics and bibliography paths are resolved in the job-directory context established by `main`. Graphics lookup tries the literal path first, then each directory declared by `\graphicspath`, and finally supported extensions when the filename has none.
+- Graphics and bibliography paths are resolved in the job-directory context established by `main`. Graphics lookup tries the literal path first, then each directory declared by `\graphicspath`, and finally supported extensions when the filename has none. Bibliography-style lookup checks the job directory and `BSTINPUTS`; successfully executed `.bst` output takes precedence over the built-in entry formatter.
 - The `.aux` path is always the input path with its extension replaced by `.aux`, regardless of `-o`.
 
 The DOCX writer emits Word fields marked dirty and enables `updateFields` in settings. Cached values are still written into the document. Visual verification in Word or another compatible editor may require updating fields, especially for the table of contents and page references.
@@ -117,7 +118,7 @@ cargo test
 cargo fmt --check
 ```
 
-There are currently 80 unit tests, all in `src/main.rs`'s module tree. They cover lexer behavior, macro expansion, recursive class/package loading, expansion rollback, native-command restoration, category-code grouping, counters, math OMML fragments, parser edge cases, text accents and glue consumption, context-sensitive `xspace` spacing, image lookup through `\graphicspath`, image sizing, auxiliary data, manual-bibliography preservation across passes, citation optional arguments, bibliography formatting, and Word style selection.
+There are currently 82 unit tests, all in `src/main.rs`'s module tree. They cover lexer behavior, macro expansion, recursive class/package loading, expansion rollback, native-command restoration, category-code grouping, counters, math OMML fragments, parser edge cases, text accents and glue consumption, context-sensitive `xspace` spacing, image lookup through `\graphicspath`, image sizing, auxiliary data, manual-bibliography preservation across passes, citation optional arguments, bibliography formatting, bounded BST execution (including conditionals, loops, sorting, name formatting, and missing fields), and Word style selection.
 
 The real-paper integration test is ignored by default because its fixture is a local, untracked project. When `target/release/test/main.tex` and its assets are available, run:
 
@@ -125,7 +126,7 @@ The real-paper integration test is ignored by default because its fixture is a l
 cargo test --test real_paper -- --ignored
 ```
 
-The test invokes the actual CLI, checks for graphics/PDF conversion failures, requires all eight images in the generated DOCX, and verifies context-sensitive `xspace` output in `word/document.xml`. Its temporary output is removed after success.
+The test invokes the actual CLI, checks for graphics/PDF conversion and BST fallback failures, requires all eight images in the generated DOCX, verifies context-sensitive `xspace` output, and checks the real `tfcad.bst` author-year citations and all 35 bibliography entries. Its temporary output is removed after success.
 
 Run a focused test by its full test name or a substring, for example:
 
