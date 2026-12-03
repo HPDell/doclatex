@@ -117,7 +117,7 @@ cargo test
 cargo fmt --check
 ```
 
-There are currently 79 unit tests, all in `src/main.rs`'s module tree. They cover lexer behavior, macro expansion, recursive class/package loading, expansion rollback, native-command restoration, category-code grouping, counters, math OMML fragments, parser edge cases, text accents and glue consumption, image lookup through `\graphicspath`, image sizing, auxiliary data, manual-bibliography preservation across passes, citation optional arguments, bibliography formatting, and Word style selection.
+There are currently 80 unit tests, all in `src/main.rs`'s module tree. They cover lexer behavior, macro expansion, recursive class/package loading, expansion rollback, native-command restoration, category-code grouping, counters, math OMML fragments, parser edge cases, text accents and glue consumption, context-sensitive `xspace` spacing, image lookup through `\graphicspath`, image sizing, auxiliary data, manual-bibliography preservation across passes, citation optional arguments, bibliography formatting, and Word style selection.
 
 The real-paper integration test is ignored by default because its fixture is a local, untracked project. When `target/release/test/main.tex` and its assets are available, run:
 
@@ -125,7 +125,7 @@ The real-paper integration test is ignored by default because its fixture is a l
 cargo test --test real_paper -- --ignored
 ```
 
-The test invokes the actual CLI, checks for graphics/PDF conversion failures, and requires all eight images in the generated DOCX. Its temporary output is removed after success.
+The test invokes the actual CLI, checks for graphics/PDF conversion failures, requires all eight images in the generated DOCX, and verifies context-sensitive `xspace` output in `word/document.xml`. Its temporary output is removed after success.
 
 Run a focused test by its full test name or a substring, for example:
 

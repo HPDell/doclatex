@@ -1025,7 +1025,34 @@ impl<'a> Parser<'a> {
             "," | ";" | ":" => buf.push(' '),
             "!" => {}
             " " | "space" | "@" => buf.push(' '),
-            "xspace" => {}
+            "xspace" => {
+                let needs_space = match self.cur.peek() {
+                    None | Some(Token::Space) | Some(Token::Char(_, CatCode::EGroup)) => false,
+                    Some(Token::CtrlSeq(next))
+                        if matches!(
+                            next.as_str(),
+                            " " | "space"
+                                | "nobreakspace"
+                                | "par"
+                                | "newline"
+                                | "linebreak"
+                                | "tabularnewline"
+                                | "\\"
+                                | "end"
+                        ) =>
+                    {
+                        false
+                    }
+                    Some(Token::Char(c, _)) => !matches!(
+                        c,
+                        '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '/' | '~'
+                    ),
+                    _ => true,
+                };
+                if needs_space && !matches!(buf.chars().last(), Some(c) if c.is_whitespace()) {
+                    buf.push(' ');
+                }
+            }
             "nobreakspace" => {
                 flush!();
                 out.push(Inline::Nbsp);
@@ -4442,6 +4469,30 @@ mod tests {
             .unwrap();
         assert!(text.contains("First [1] and second [2]."), "got {text}");
         assert_eq!(bib.items.len(), 2);
+    }
+
+    #[test]
+    fn xspace_adds_spaces_only_where_needed() {
+        let mut st = State::new();
+        let source = lex(
+            r"\newcommand{\DLAN}{DLAN\xspace}\begin{document}\DLAN learns. \DLAN, \DLAN. \DLAN! \DLAN? \DLAN; \DLAN: \DLAN) \DLAN] \DLAN\ already \DLAN~cited {\DLAN} grouped \DLAN\\next \DLAN\end{document}",
+            &default_catcodes(),
+        );
+        let expanded = Expander::new(&mut st).expand_all(source);
+        let result = parse_document(&mut st, expanded, &AuxData::default(), &mut BibState::new());
+        let text = result
+            .doc
+            .blocks
+            .iter()
+            .find_map(|block| match block {
+                Block::Para { inlines, .. } => Some(inlines_to_text(inlines)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            text,
+            "DLAN learns. DLAN, DLAN. DLAN! DLAN? DLAN; DLAN: DLAN) DLAN] DLAN already DLAN cited DLAN grouped DLAN next DLAN"
+        );
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -56,6 +57,21 @@ fn compiles_real_paper_with_graphicspath() {
         media.len(),
         8,
         "expected all eight figures referenced through graphicspath"
+    );
+
+    let mut document = String::new();
+    archive
+        .by_name("word/document.xml")
+        .unwrap()
+        .read_to_string(&mut document)
+        .unwrap();
+    assert!(
+        document.contains("GeoAggregator applies"),
+        "xspace should separate a macro from the following word"
+    );
+    assert!(
+        !document.contains("GeoAggregator \u{a0}"),
+        "xspace should not duplicate an explicit nonbreaking space"
     );
     fs::remove_file(output).unwrap();
 }

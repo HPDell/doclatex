@@ -43,6 +43,7 @@ Class and package support is semantic but partial: recognizing a package name do
 - Itemized, enumerated, nested, custom-label, and description lists.
 - Footnotes, external hyperlinks, verbatim text, and `lstlisting` content.
 - Common text accents, using precomposed Unicode characters where available and combining marks otherwise.
+- Context-sensitive `\xspace` handling for user macros, including suppression before punctuation and avoidance of duplicate explicit whitespace.
 - `abstract`, quotation, alignment, `minipage`, theorem-like, and user-defined environments.
 - Generic paragraph-based environments receive their own Word paragraph style; `abstract` uses the dedicated `Abstract` style.
 
@@ -176,7 +177,7 @@ Unsupported control sequences are generally discarded with a warning, while read
 
 ## Development
 
-Run the 79 unit tests and formatting check from the repository root:
+Run the 80 unit tests and formatting check from the repository root:
 
 ```sh
 cargo test
