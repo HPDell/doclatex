@@ -8,6 +8,8 @@ use crate::engine::*;
 use crate::math;
 use crate::model::*;
 use crate::token::*;
+use std::collections::HashMap;
+use std::path::PathBuf;
 
 #[derive(Clone, Default)]
 struct Style {
@@ -63,6 +65,7 @@ pub struct Parser<'a> {
     para_indent: bool,
     math_bold: bool,
     progress_total: usize,
+    inline_depth: usize,
 }
 
 pub struct ParseResult {
@@ -101,6 +104,7 @@ pub fn parse_document(
         para_indent: true,
         math_bold: false,
         progress_total,
+        inline_depth: 0,
     };
     p.run();
     let mut doc = Document::new();
@@ -108,6 +112,7 @@ pub fn parse_document(
     doc.footnotes = std::mem::take(&mut p.footnotes);
     doc.labels = std::mem::take(&mut p.labels);
     doc.warnings = p.st.warnings.clone();
+    doc.line_stretch = p.st.line_stretch;
     let title = p
         .title
         .take()
@@ -188,6 +193,19 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_block_progress(&mut self) {
+        let before = self.cur.pos;
+        self.parse_block();
+        if self.cur.pos == before {
+            if let Some(token) = self.cur.next() {
+                self.st.warn(format!(
+                    "parser made no progress on {}; discarded token",
+                    detokenize(&[token])
+                ));
+            }
+        }
+    }
+
     fn run(&mut self) {
         loop {
             self.report_progress();
@@ -195,7 +213,7 @@ impl<'a> Parser<'a> {
             if self.cur.at_end() || self.stop_document {
                 break;
             }
-            self.parse_block();
+            self.parse_block_progress();
         }
         self.flush_para();
         self.report_progress();
@@ -210,7 +228,7 @@ impl<'a> Parser<'a> {
             if self.cur.peek().is_some_and(|t| stop(t)) {
                 break;
             }
-            self.parse_block();
+            self.parse_block_progress();
             if matches!(self.cur.peek(), Some(Token::CtrlSeq(n)) if n == "par") {
                 self.flush_para();
             }
@@ -474,6 +492,12 @@ impl<'a> Parser<'a> {
         style: &mut Style,
         extra_stop: &dyn Fn(&Token) -> bool,
     ) -> Vec<Inline> {
+        if self.inline_depth >= 256 {
+            self.st
+                .warn("inline nesting exceeded 256 levels; discarded group");
+            return vec![];
+        }
+        self.inline_depth += 1;
         let mut out: Vec<Inline> = vec![];
         let mut buf = String::new();
         let mut buf_style = style.clone();
@@ -578,6 +602,7 @@ impl<'a> Parser<'a> {
         }
         flush!();
         fixup_text(&mut out);
+        self.inline_depth -= 1;
         out
     }
 
@@ -669,6 +694,27 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
+            "linespread" | "setstretch" => {
+                let value = detokenize(&self.cur.read_group());
+                if let Ok(stretch) = value.trim().parse::<f64>() {
+                    self.st.line_stretch = stretch.max(0.1);
+                }
+            }
+            "graphicspath" => {
+                let paths = self.cur.read_group();
+                let mut cur = Cursor::new(paths);
+                self.st.graphics_paths.clear();
+                while !cur.at_end() {
+                    cur.skip_spaces();
+                    if cur.at_end() {
+                        break;
+                    }
+                    let path = detokenize(&cur.read_group()).trim().to_string();
+                    if !path.is_empty() {
+                        self.st.graphics_paths.push(PathBuf::from(path));
+                    }
+                }
+            }
             "hypersetup"
             | "pagestyle"
             | "thispagestyle"
@@ -677,7 +723,6 @@ impl<'a> Parser<'a> {
             | "setsansfont"
             | "setmonofont"
             | "setCJKmainfont"
-            | "linespread"
             | "addtocontents"
             | "markboth"
             | "markright"
@@ -980,14 +1025,12 @@ impl<'a> Parser<'a> {
             "," | ";" | ":" => buf.push(' '),
             "!" => {}
             " " | "space" | "@" => buf.push(' '),
+            "xspace" => {}
             "nobreakspace" => {
                 flush!();
                 out.push(Inline::Nbsp);
             }
-            "~" => {
-                buf.push(' ');
-            }
-            "newline" | "linebreak" | "tabularnewline" => {
+            "newline" | "linebreak" | "tabularnewline" | "And" | "AND" => {
                 flush!();
                 out.push(Inline::LineBreak);
             }
@@ -998,6 +1041,10 @@ impl<'a> Parser<'a> {
             }
             "hspace" | "hspace*" => {
                 let _ = self.cur.read_group();
+                buf.push(' ');
+            }
+            "hskip" => {
+                self.discard_glue();
                 buf.push(' ');
             }
             "hfill" | "dotfill" | "hrulefill" => buf.push(' '),
@@ -1205,6 +1252,7 @@ impl<'a> Parser<'a> {
             | "citeyearpar" | "citeonline" | "nocite" => {
                 flush!();
                 let _opt = self.cur.read_optional();
+                let _postnote = self.cur.read_optional();
                 let g = self.cur.read_group();
                 let keys: Vec<String> = detokenize(&g)
                     .split(',')
@@ -1289,8 +1337,12 @@ impl<'a> Parser<'a> {
             "hyphenation" => {
                 let _ = self.cur.read_group();
             }
+            "'" | "`" | "\"" | "^" | "~" | "=" | "." | "u" | "v" | "H" | "c" | "d" | "b" | "r"
+            | "k" | "t" => {
+                let argument = self.cur.read_group();
+                buf.push_str(&text_accent(name, &argument));
+            }
             "_" => buf.push('_'),
-            "^" => buf.push('^'),
             "%" => buf.push('%'),
             "&" => buf.push('&'),
             "#" => buf.push('#'),
@@ -1315,20 +1367,41 @@ impl<'a> Parser<'a> {
             }
             "mboxempty" => {}
             _ => {
-                // fontAwesome? plain symbol fallback: render the name literally
-                if name.chars().all(|c| !c.is_ascii_alphabetic()) && name.len() == 1 {
+                if name.chars().all(|c| !c.is_ascii_alphabetic()) {
                     buf.push_str(name);
-                } else if name.chars().all(|c| !c.is_ascii_alphabetic()) {
-                    buf.push_str(name);
-                } else {
+                } else if self.st.warned_undefined.insert(format!("text:{}", name)) {
                     self.st.warn(format!(
-                        "unsupported control sequence \\{}; rendered literally",
+                        "unsupported control sequence \\{}; discarded",
                         name
                     ));
-                    buf.push('\\');
-                    buf.push_str(name);
                 }
             }
+        }
+    }
+
+    fn discard_glue(&mut self) {
+        let _ = scan_dimen(self.st, &mut self.cur);
+        loop {
+            self.cur.skip_spaces();
+            match self.cur.peek() {
+                Some(Token::CtrlSeq(name)) if matches!(name.as_str(), "@plus" | "@minus") => {
+                    self.cur.pos += 1;
+                }
+                Some(Token::Char(c, CatCode::Letter)) if matches!(c, 'p' | 'm') => {
+                    let start = self.cur.pos;
+                    let mut word = String::new();
+                    while let Some(Token::Char(c, CatCode::Letter)) = self.cur.peek() {
+                        word.push(*c);
+                        self.cur.pos += 1;
+                    }
+                    if !matches!(word.as_str(), "plus" | "minus") {
+                        self.cur.pos = start;
+                        break;
+                    }
+                }
+                _ => break,
+            }
+            let _ = scan_dimen(self.st, &mut self.cur);
         }
     }
 
@@ -1607,25 +1680,40 @@ impl<'a> Parser<'a> {
                 let short = detokenize(&self.cur.read_group());
                 let long = detokenize(&self.cur.read_group());
                 let mut e = GlossEntry {
-                    short,
-                    long,
+                    short: short.clone(),
+                    long: long.clone(),
                     first: None,
                     short_plural: None,
                     long_plural: None,
                     description: None,
                     used: false,
                     is_acronym: true,
+                    fields: HashMap::new(),
                 };
+                e.fields
+                    .insert("short".into(), lex(&short, &self.st.catcodes));
+                e.fields
+                    .insert("text".into(), lex(&short, &self.st.catcodes));
+                e.fields
+                    .insert("name".into(), lex(&short, &self.st.catcodes));
+                e.fields
+                    .insert("long".into(), lex(&long, &self.st.catcodes));
                 if let Some(o) = opts {
                     for kv in split_keyvals(&detokenize(&o)) {
                         if let Some((k, v)) = kv.split_once('=') {
-                            match k.trim() {
-                                "shortplural" => e.short_plural = Some(strip_outer_group(v)),
-                                "longplural" => e.long_plural = Some(strip_outer_group(v)),
-                                "first" => e.first = Some(strip_outer_group(v)),
-                                "description" => e.description = Some(strip_outer_group(v)),
+                            let key = k.trim();
+                            let value = strip_outer_group(v);
+                            match key {
+                                "shortplural" => e.short_plural = Some(value.clone()),
+                                "longplural" => e.long_plural = Some(value.clone()),
+                                "first" => e.first = Some(value.clone()),
+                                "description" => e.description = Some(value.clone()),
                                 _ => {}
                             }
+                            e.fields.insert(
+                                canonical_gloss_field(key).to_string(),
+                                lex(&value, &self.st.catcodes),
+                            );
                         }
                     }
                 }
@@ -1643,27 +1731,42 @@ impl<'a> Parser<'a> {
                     description: None,
                     used: false,
                     is_acronym: false,
+                    fields: HashMap::new(),
                 };
                 let mut name_v = None;
                 for kv in split_keyvals(&body) {
                     if let Some((k, v)) = kv.split_once('=') {
-                        match k.trim() {
-                            "name" => name_v = Some(strip_outer_group(v)),
-                            "description" => e.description = Some(strip_outer_group(v)),
-                            "first" => e.first = Some(strip_outer_group(v)),
-                            "plural" => e.long_plural = Some(strip_outer_group(v)),
-                            "long" => e.long = strip_outer_group(v),
-                            "short" => e.short = strip_outer_group(v),
+                        let key = k.trim();
+                        let value = strip_outer_group(v);
+                        match key {
+                            "name" => name_v = Some(value.clone()),
+                            "description" => e.description = Some(value.clone()),
+                            "first" => e.first = Some(value.clone()),
+                            "plural" => e.long_plural = Some(value.clone()),
+                            "long" => e.long = value.clone(),
+                            "short" => e.short = value.clone(),
                             _ => {}
                         }
+                        e.fields.insert(
+                            canonical_gloss_field(key).to_string(),
+                            lex(&value, &self.st.catcodes),
+                        );
                     }
                 }
+                let name = name_v.unwrap_or_default();
                 if e.long.is_empty() {
-                    e.long = name_v.unwrap_or_default();
+                    e.long = name.clone();
                 }
                 if e.short.is_empty() {
                     e.short = e.long.clone();
                 }
+                e.fields
+                    .entry("name".into())
+                    .or_insert_with(|| lex(&name, &self.st.catcodes));
+                e.fields
+                    .insert("long".into(), lex(&e.long, &self.st.catcodes));
+                e.fields
+                    .insert("short".into(), lex(&e.short, &self.st.catcodes));
                 self.st.gloss.entries.insert(lab, e);
             }
             "gls" | "Gls" | "glspl" | "Glspl" | "acrshort" | "acrlong" | "acrfull" | "Acrshort"
@@ -2221,26 +2324,39 @@ impl<'a> Parser<'a> {
             }
         }
         let name = detokenize(&self.cur.read_group()).trim().to_string();
-        // find file
-        let mut path = std::path::PathBuf::from(&name);
-        let mut tried = vec![path.clone()];
-        if path.extension().is_none() {
+        let mut candidates = vec![PathBuf::from(&name)];
+        candidates.extend(
+            self.st
+                .graphics_paths
+                .iter()
+                .map(|directory| directory.join(&name)),
+        );
+        let mut path = None;
+        for candidate in candidates {
+            if candidate.extension().is_some() {
+                if candidate.exists() {
+                    path = Some(candidate);
+                    break;
+                }
+                continue;
+            }
             for ext in [
                 "png", "jpg", "jpeg", "pdf", "svg", "PNG", "JPG", "JPEG", "PDF", "SVG",
             ] {
-                let p = std::path::PathBuf::from(format!("{}.{}", name, ext));
-                tried.push(p.clone());
-                if p.exists() {
-                    path = p;
+                let with_extension = candidate.with_extension(ext);
+                if with_extension.exists() {
+                    path = Some(with_extension);
                     break;
                 }
             }
+            if path.is_some() {
+                break;
+            }
         }
-        if !path.exists() {
+        let Some(path) = path else {
             self.st.warn(format!("image not found: {}", name));
-            let _ = tried;
             return None;
-        }
+        };
         let extension = path
             .extension()
             .and_then(|e| e.to_str())
@@ -2404,7 +2520,7 @@ impl<'a> Parser<'a> {
             if matches!(self.cur.peek(), Some(Token::CtrlSeq(n)) if n == "end") {
                 break;
             }
-            self.parse_block();
+            self.parse_block_progress();
             // paragraph flush on par boundaries happens at block starts
             if matches!(self.cur.peek(), Some(Token::CtrlSeq(n)) if n == "par") {
                 self.flush_para();
@@ -2452,7 +2568,7 @@ impl<'a> Parser<'a> {
                 break;
             } else {
                 // stray content: treat as loose paragraph in list
-                self.parse_block();
+                self.parse_block_progress();
             }
         }
         if matches!(self.cur.peek(), Some(Token::CtrlSeq(n)) if n == "end") {
@@ -2479,7 +2595,7 @@ impl<'a> Parser<'a> {
             {
                 break;
             }
-            self.parse_block();
+            self.parse_block_progress();
             if matches!(self.cur.peek(), Some(Token::CtrlSeq(n)) if n == "par") {
                 self.flush_para();
             }
@@ -2507,7 +2623,7 @@ impl<'a> Parser<'a> {
             } else if matches!(self.cur.peek(), Some(Token::CtrlSeq(n)) if n == "end") {
                 break;
             } else {
-                self.parse_block();
+                self.parse_block_progress();
             }
         }
         if matches!(self.cur.peek(), Some(Token::CtrlSeq(n)) if n == "end") {
@@ -2629,7 +2745,7 @@ impl<'a> Parser<'a> {
                 }
                 Some(Token::CtrlSeq(n)) if n == "end" => break,
                 _ => {
-                    self.parse_block();
+                    self.parse_block_progress();
                     if matches!(self.cur.peek(), Some(Token::CtrlSeq(n)) if n == "par") {
                         self.flush_para();
                     }
@@ -2769,13 +2885,18 @@ impl<'a> Parser<'a> {
                         .map(|l| detokenize(&l))
                         .unwrap_or_else(|| format!("[{}]", n));
                     // register so \cite works
-                    self.bib.items.push(bib::BibItemFull {
+                    let item = bib::BibItemFull {
                         key: key.clone(),
                         label: lab.clone(),
                         number: n,
                         content: content.clone(),
                         anchor: format!("bibitem-{}", bib::sanitize_anchor(&key)),
-                    });
+                    };
+                    if let Some(existing) = self.bib.items.iter_mut().find(|item| item.key == key) {
+                        *existing = item;
+                    } else {
+                        self.bib.items.push(item);
+                    }
                     items.push(BibItem {
                         key,
                         label: lab,
@@ -2785,7 +2906,7 @@ impl<'a> Parser<'a> {
                 Some(Token::CtrlSeq(c)) if c == "end" => break,
                 _ => {
                     // stray text between items: append to previous item
-                    self.parse_block();
+                    self.parse_block_progress();
                 }
             }
         }
@@ -3390,6 +3511,92 @@ fn wrap_style(style: &Style, inline: Inline) -> Inline {
     cur
 }
 
+fn text_accent(accent: &str, tokens: &[Token]) -> String {
+    let base = strip_outer_group(&detokenize(tokens));
+    let base = match base.as_str() {
+        r"\i" => "ı",
+        r"\j" => "ȷ",
+        _ => base.as_str(),
+    };
+    let mut chars = base.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let composed = match (accent, first) {
+        ("\"", 'a') => Some('ä'),
+        ("\"", 'e') => Some('ë'),
+        ("\"", 'i') => Some('ï'),
+        ("\"", 'o') => Some('ö'),
+        ("\"", 'u') => Some('ü'),
+        ("\"", 'y') => Some('ÿ'),
+        ("\"", 'A') => Some('Ä'),
+        ("\"", 'E') => Some('Ë'),
+        ("\"", 'I') => Some('Ï'),
+        ("\"", 'O') => Some('Ö'),
+        ("\"", 'U') => Some('Ü'),
+        ("'", 'a') => Some('á'),
+        ("'", 'e') => Some('é'),
+        ("'", 'i') => Some('í'),
+        ("'", 'o') => Some('ó'),
+        ("'", 'u') => Some('ú'),
+        ("'", 'y') => Some('ý'),
+        ("'", 'A') => Some('Á'),
+        ("'", 'E') => Some('É'),
+        ("'", 'I') => Some('Í'),
+        ("'", 'O') => Some('Ó'),
+        ("'", 'U') => Some('Ú'),
+        ("`", 'a') => Some('à'),
+        ("`", 'e') => Some('è'),
+        ("`", 'i') => Some('ì'),
+        ("`", 'o') => Some('ò'),
+        ("`", 'u') => Some('ù'),
+        ("^", 'a') => Some('â'),
+        ("^", 'e') => Some('ê'),
+        ("^", 'i') => Some('î'),
+        ("^", 'o') => Some('ô'),
+        ("^", 'u') => Some('û'),
+        ("~", 'a') => Some('ã'),
+        ("~", 'n') => Some('ñ'),
+        ("~", 'o') => Some('õ'),
+        ("c", 'c') => Some('ç'),
+        ("c", 'C') => Some('Ç'),
+        ("r", 'a') => Some('å'),
+        ("r", 'A') => Some('Å'),
+        ("v", 'c') => Some('č'),
+        ("v", 's') => Some('š'),
+        ("v", 'z') => Some('ž'),
+        _ => None,
+    };
+    let mut out = String::new();
+    if let Some(composed) = composed {
+        out.push(composed);
+    } else {
+        out.push(first);
+        let mark = match accent {
+            "'" => '\u{0301}',
+            "`" => '\u{0300}',
+            "\"" => '\u{0308}',
+            "^" => '\u{0302}',
+            "~" => '\u{0303}',
+            "=" => '\u{0304}',
+            "." => '\u{0307}',
+            "u" => '\u{0306}',
+            "v" => '\u{030c}',
+            "H" => '\u{030b}',
+            "c" => '\u{0327}',
+            "d" => '\u{0323}',
+            "b" => '\u{0331}',
+            "r" => '\u{030a}',
+            "k" => '\u{0328}',
+            "t" => '\u{0361}',
+            _ => return base.to_string(),
+        };
+        out.push(mark);
+    }
+    out.extend(chars);
+    out
+}
+
 fn fixup_text(inlines: &mut [Inline]) {
     for i in inlines {
         match i {
@@ -3807,6 +4014,126 @@ mod tests {
     use super::*;
 
     #[test]
+    fn glossary_fields_drive_conditionals_and_citations_during_expansion() {
+        let mut st = State::new();
+        let tokens = lex(
+            r"\newacronym[user1={CitationKey}]{gtwr}{GTWR}{geographically and temporally weighted regression}\newcommand{\glscite}[1]{\glsentrylong{#1} \ifglshasfield{useri}{#1}{\citep[\glsentryshort{#1};][]{\glscurrentfieldvalue}}{}\glsunset{#1}}\newcommand{\glstitle}[1]{\glsentrytitlecase{#1}{long}~(\glsentryshort{#1})\glsunset{#1}}\begin{document}\glscite{gtwr}\par\glstitle{gtwr}\end{document}",
+            &default_catcodes(),
+        );
+        let expanded = Expander::new(&mut st).expand_all(tokens);
+        let mut bib = BibState::new();
+        let result = parse_document(&mut st, expanded, &AuxData::default(), &mut bib);
+        let text = result
+            .doc
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::Para { inlines, .. } => Some(inlines_to_text(inlines)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            text.contains("geographically and temporally weighted regression"),
+            "{}",
+            text
+        );
+        assert!(
+            text.contains("Geographically and temporally weighted regression (GTWR)"),
+            "{}",
+            text
+        );
+        assert_eq!(bib.cited, vec!["CitationKey"]);
+        assert!(!text.contains("[?]]"), "{}", text);
+        for command in [
+            "glsentrylong",
+            "glsentryshort",
+            "glsentrytitlecase",
+            "ifglshasfield",
+            "glscurrentfieldvalue",
+        ] {
+            assert!(!text.contains(command), "{} in {}", command, text);
+        }
+    }
+
+    #[test]
+    fn unknown_commands_are_discarded_without_losing_their_group_contents() {
+        let mut st = State::new();
+        let tokens = lex(
+            r"\begin{document}Before \notarealmacro{kept} after.\begin{tabular}{l}\notatablecommand Visible\end{tabular}\end{document}",
+            &default_catcodes(),
+        );
+        let result = parse_document(&mut st, tokens, &AuxData::default(), &mut BibState::new());
+        let paragraph = result
+            .doc
+            .blocks
+            .iter()
+            .find_map(|block| match block {
+                Block::Para { inlines, .. } => Some(inlines_to_text(inlines)),
+                _ => None,
+            })
+            .unwrap();
+        assert!(paragraph.contains("Before kept after."), "{}", paragraph);
+        assert!(!paragraph.contains("notarealmacro"), "{}", paragraph);
+        let table = result
+            .doc
+            .blocks
+            .iter()
+            .find_map(|block| match block {
+                Block::TableBlock(table) => Some(table),
+                _ => None,
+            })
+            .unwrap();
+        let cell_text = table
+            .rows
+            .iter()
+            .flat_map(|row| &row.cells)
+            .flat_map(|cell| &cell.blocks)
+            .filter_map(|block| match block {
+                Block::Para { inlines, .. } => Some(inlines_to_text(inlines)),
+                _ => None,
+            })
+            .collect::<String>();
+        assert!(cell_text.contains("Visible"), "{}", cell_text);
+        assert!(!cell_text.contains("notatablecommand"), "{}", cell_text);
+        assert!(result
+            .doc
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("discarded")));
+    }
+
+    #[test]
+    fn stray_group_end_is_discarded_without_stalling_the_parser() {
+        let mut st = State::new();
+        let tokens = lex(
+            r"\begin{document}Before } after.\end{document}",
+            &default_catcodes(),
+        );
+        let result = parse_document(&mut st, tokens, &AuxData::default(), &mut BibState::new());
+        let text = result
+            .doc
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::Para { inlines, .. } => Some(inlines_to_text(inlines)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            text.contains("Before") && text.contains("after."),
+            "{}",
+            text
+        );
+        assert!(result
+            .doc
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("parser made no progress")));
+    }
+
+    #[test]
     fn parenthesized_inline_math_is_not_emitted_as_text() {
         let mut st = State::new();
         let tokens = lex(
@@ -4082,6 +4409,64 @@ mod tests {
     }
 
     #[test]
+    fn manual_bibliography_items_survive_into_the_second_pass() {
+        let source = r"\begin{document}First \cite{first} and second \cite{second}.\begin{thebibliography}{10}\bibitem{first}First entry.\bibitem{second}Second entry.\end{thebibliography}\end{document}";
+        let mut first_state = State::new();
+        let mut bib = BibState::new();
+        let first_tokens = lex(source, &default_catcodes());
+        let _ = parse_document(
+            &mut first_state,
+            first_tokens,
+            &AuxData::default(),
+            &mut bib,
+        );
+        bib.resolve(std::path::Path::new("."));
+        assert_eq!(bib.items.len(), 2);
+
+        let mut second_state = State::new();
+        let second_tokens = lex(source, &default_catcodes());
+        let second = parse_document(
+            &mut second_state,
+            second_tokens,
+            &AuxData::default(),
+            &mut bib,
+        );
+        let text = second
+            .doc
+            .blocks
+            .iter()
+            .find_map(|block| match block {
+                Block::Para { inlines, .. } => Some(inlines_to_text(inlines)),
+                _ => None,
+            })
+            .unwrap();
+        assert!(text.contains("First [1] and second [2]."), "got {text}");
+        assert_eq!(bib.items.len(), 2);
+    }
+
+    #[test]
+    fn text_accents_and_newblock_glue_do_not_leak_markup() {
+        let mut st = State::new();
+        let tokens = lex(
+            r#"\begin{document}G\"{u}l, J\"urgen, \c{c} and \'{e}.\newblock Next\hskip .11em plus.33em minus.07em End\end{document}"#,
+            &default_catcodes(),
+        );
+        let result = parse_document(&mut st, tokens, &AuxData::default(), &mut BibState::new());
+        let text = result
+            .doc
+            .blocks
+            .iter()
+            .find_map(|block| match block {
+                Block::Para { inlines, .. } => Some(inlines_to_text(inlines)),
+                _ => None,
+            })
+            .unwrap();
+        assert!(text.contains("Gül, Jürgen, ç and é."), "got {text}");
+        assert!(text.contains("Next End"), "got {text}");
+        assert!(!text.contains(".11em"));
+    }
+
+    #[test]
     fn paragraph_environments_preserve_style_names() {
         let mut st = State::new();
         let tokens = lex(
@@ -4104,6 +4489,66 @@ mod tests {
             .blocks
             .iter()
             .any(|block| matches!(block, Block::Heading { .. })));
+    }
+
+    #[test]
+    fn graphics_paths_are_read_from_nested_groups() {
+        let mut st = State::new();
+        let tokens = lex(
+            r"\graphicspath{{figures/}{./images/}}\begin{document}Text\end{document}",
+            &default_catcodes(),
+        );
+        let _ = parse_document(&mut st, tokens, &AuxData::default(), &mut BibState::new());
+        assert_eq!(
+            st.graphics_paths,
+            vec![PathBuf::from("figures/"), PathBuf::from("./images/")]
+        );
+    }
+
+    #[test]
+    fn graphicspath_resolves_actual_images() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "doclatex-graphics-{}-{}",
+            std::process::id(),
+            unique
+        ));
+        let figures = dir.join("figures");
+        std::fs::create_dir_all(&figures).unwrap();
+        std::fs::write(
+            figures.join("pixel.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="10pt" height="20pt"></svg>"#,
+        )
+        .unwrap();
+        let path_group = format!("{{{}/}}", figures.to_string_lossy().replace('\\', "/"));
+        let mut source = format!("\\graphicspath{{{}}}", path_group);
+        source.push_str("\\begin{document}\\includegraphics{pixel}\\end{document}");
+
+        let mut st = State::new();
+        let tokens = lex(&source, &default_catcodes());
+        let result = parse_document(&mut st, tokens, &AuxData::default(), &mut BibState::new());
+        let image = result
+            .doc
+            .blocks
+            .iter()
+            .find_map(|block| match block {
+                Block::Para { inlines, .. } => inlines.iter().find_map(|inline| match inline {
+                    Inline::Image(image) => Some(image),
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .expect("graphicspath should resolve the image");
+        assert!(image.path.ends_with("pixel.svg"));
+        assert_eq!((image.width_pt, image.height_pt), (Some(10.0), Some(20.0)));
+        assert!(!st
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("image not found")));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

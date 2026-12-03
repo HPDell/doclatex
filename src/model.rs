@@ -278,6 +278,7 @@ pub struct Document {
     /// label key, number, title, counter
     pub labels: Vec<(String, String, Option<String>, String)>,
     pub warnings: Vec<String>,
+    pub line_stretch: f64,
 }
 
 impl Document {
@@ -287,6 +288,7 @@ impl Document {
             footnotes: vec![],
             labels: vec![],
             warnings: vec![],
+            line_stretch: 1.0,
         }
     }
 }

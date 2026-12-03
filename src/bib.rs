@@ -97,6 +97,9 @@ impl BibState {
 
     /// Parse .bib files and build bibliography items per the active style.
     pub fn resolve(&mut self, jobname_dir: &std::path::Path) {
+        if self.files.is_empty() && !self.items.is_empty() {
+            return;
+        }
         // Load entries from files (merge; later files override).
         for (index, f) in self.files.iter().enumerate() {
             if let Some(progress) = &self.progress {
