@@ -87,6 +87,7 @@ pub struct GlossEntry {
     pub used: bool,
     /// Citation-style: print short form on first use.
     pub is_acronym: bool,
+    pub fields: HashMap<String, Vec<Token>>,
 }
 
 impl GlossEntry {
@@ -100,11 +101,212 @@ impl GlossEntry {
             .clone()
             .unwrap_or_else(|| format!("{}s", self.long))
     }
+
+    pub fn field(&self, name: &str) -> Option<&Vec<Token>> {
+        self.fields.get(canonical_gloss_field(name))
+    }
 }
 
-#[derive(Default, Debug)]
+pub(crate) fn canonical_gloss_field(name: &str) -> &str {
+    match name.trim() {
+        "user1" => "useri",
+        "user2" => "userii",
+        "user3" => "useriii",
+        "user4" => "useriv",
+        "user5" => "userv",
+        "user6" => "uservi",
+        other => other,
+    }
+}
+
+fn gloss_key_values(tokens: &[Token]) -> Vec<(String, Vec<Token>)> {
+    let mut items = vec![];
+    let mut start = 0;
+    let mut depth = 0i32;
+    for (index, token) in tokens.iter().enumerate() {
+        match token {
+            Token::Char(_, CatCode::BGroup) => depth += 1,
+            Token::Char(_, CatCode::EGroup) => depth -= 1,
+            Token::Char(',', _) if depth == 0 => {
+                if let Some(item) = gloss_key_value(&tokens[start..index]) {
+                    items.push(item);
+                }
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if let Some(item) = gloss_key_value(&tokens[start..]) {
+        items.push(item);
+    }
+    items
+}
+
+fn gloss_key_value(tokens: &[Token]) -> Option<(String, Vec<Token>)> {
+    let mut depth = 0i32;
+    let mut equals = None;
+    for (index, token) in tokens.iter().enumerate() {
+        match token {
+            Token::Char(_, CatCode::BGroup) => depth += 1,
+            Token::Char(_, CatCode::EGroup) => depth -= 1,
+            Token::Char('=', _) if depth == 0 => {
+                equals = Some(index);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let equals = equals?;
+    let key = detokenize(&tokens[..equals]).trim().to_string();
+    if key.is_empty() {
+        return None;
+    }
+    let mut value = tokens[equals + 1..].to_vec();
+    while matches!(value.first(), Some(Token::Space)) {
+        value.remove(0);
+    }
+    while matches!(value.last(), Some(Token::Space)) {
+        value.pop();
+    }
+    if value.len() >= 2
+        && value.first().is_some_and(Token::is_bgroup)
+        && value.last().is_some_and(Token::is_egroup)
+    {
+        let mut nesting = 0i32;
+        let outer_wraps_all = value.iter().enumerate().all(|(index, token)| {
+            match token {
+                Token::Char(_, CatCode::BGroup) => nesting += 1,
+                Token::Char(_, CatCode::EGroup) => nesting -= 1,
+                _ => {}
+            }
+            nesting > 0 || index + 1 == value.len()
+        });
+        if outer_wraps_all {
+            value = value[1..value.len() - 1].to_vec();
+        }
+    }
+    Some((key, value))
+}
+
+fn string_tokens(value: &str) -> Vec<Token> {
+    value
+        .chars()
+        .map(|c| {
+            if c.is_whitespace() {
+                Token::Space
+            } else {
+                Token::Char(c, CatCode::Other)
+            }
+        })
+        .collect()
+}
+
+fn capitalize_gloss_tokens(tokens: &mut [Token]) {
+    for token in tokens {
+        match token {
+            Token::Char(c, _) if c.is_alphabetic() => {
+                *c = c.to_uppercase().next().unwrap_or(*c);
+                break;
+            }
+            Token::Space => {}
+            _ => break,
+        }
+    }
+}
+
+fn ifcat_code(st: &State, token: &Token) -> Option<u8> {
+    let mut token = token;
+    for _ in 0..16 {
+        match token {
+            Token::Char(_, category) => return Some(*category as u8),
+            Token::Space => return Some(CatCode::Space as u8),
+            Token::CtrlSeq(name) => match st.defs.get(name) {
+                Some(Meaning::LetToken(inner)) => token = inner,
+                _ => return None,
+            },
+        }
+    }
+    None
+}
+
+fn is_engine_primitive(name: &str) -> bool {
+    matches!(
+        name,
+        "relax"
+            | "protect"
+            | "expandafter"
+            | "noexpand"
+            | "csname"
+            | "endcsname"
+            | "string"
+            | "meaning"
+            | "the"
+            | "number"
+            | "romannumeral"
+            | "value"
+            | "iftrue"
+            | "iffalse"
+            | "ifmmode"
+            | "ifhmode"
+            | "ifvmode"
+            | "ifinner"
+            | "ifcat"
+            | "ifnum"
+            | "ifodd"
+            | "ifx"
+            | "ifdim"
+            | "ifundefined"
+            | "else"
+            | "fi"
+            | "let"
+            | "futurelet"
+            | "catcode"
+            | "newif"
+            | "def"
+            | "gdef"
+            | "edef"
+            | "xdef"
+            | "global"
+            | "long"
+            | "outer"
+            | "newcommand"
+            | "renewcommand"
+            | "providecommand"
+            | "input"
+            | "include"
+            | "endinput"
+    )
+}
+
+fn command_meaning(st: &State, name: &str) -> Option<Meaning> {
+    st.defs.get(name).cloned().or_else(|| {
+        if is_native(name) || is_engine_primitive(name) {
+            Some(Meaning::LetToken(Token::CtrlSeq(name.to_string())))
+        } else {
+            None
+        }
+    })
+}
+
+fn native_command_name(st: &State, name: &str) -> Option<String> {
+    let mut name = name;
+    for _ in 0..16 {
+        match st.defs.get(name) {
+            Some(Meaning::LetToken(Token::CtrlSeq(next))) => name = next,
+            Some(_) => return None,
+            None if is_native(name) || is_engine_primitive(name) => {
+                return Some(name.to_string());
+            }
+            None => return None,
+        }
+    }
+    None
+}
+
+#[derive(Clone, Default, Debug)]
 pub struct GlossStore {
     pub entries: HashMap<String, GlossEntry>,
+    pub current_field_value: Option<Vec<Token>>,
 }
 
 #[derive(Clone, Debug)]
@@ -116,7 +318,7 @@ pub struct RefTarget {
     pub title: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct State {
     pub catcodes: CatCodeTable,
     pub defs: HashMap<String, Meaning>,
@@ -135,6 +337,8 @@ pub struct State {
     pub paper: String, // "a4" | "letter"
     pub two_column: bool,
     pub text_width_pt: f64,
+    pub graphics_paths: Vec<PathBuf>,
+    pub line_stretch: f64,
     pub jobname: String,
     /// hyperref loaded? (links colored)
     pub hyperref_loaded: bool,
@@ -156,6 +360,8 @@ pub struct State {
     /// approximation of math mode nesting, for \ifmmode
     pub math_depth: usize,
     pub progress: Option<Progress>,
+    pub max_expansion_steps: usize,
+    pub max_output_tokens: usize,
 }
 
 impl State {
@@ -176,6 +382,8 @@ impl State {
             paper: "letter".into(),
             two_column: false,
             text_width_pt: 468.0,
+            graphics_paths: vec![],
+            line_stretch: 1.0,
             jobname: "texput".into(),
             hyperref_loaded: false,
             hidelinks: false,
@@ -188,6 +396,8 @@ impl State {
             crefnames: HashMap::new(),
             math_depth: 0,
             progress: None,
+            max_expansion_steps: 2_000_000,
+            max_output_tokens: 500_000,
         };
         st.actives.insert(
             '~',
@@ -636,8 +846,8 @@ pub fn is_native(name: &str) -> bool {
         // document
         "documentclass" | "begin" | "end" | "title" | "author" | "date" | "thanks"
         | "maketitle" | "tableofcontents" | "listoffigures" | "listoftables" | "appendix"
-        | "frontmatter" | "mainmatter" | "backmatter" | "linespread" | "geometry"
-        | "newgeometry" | "AtBeginDocument" | "hypersetup" | "pagestyle" | "thispagestyle"
+        | "frontmatter" | "mainmatter" | "backmatter" | "linespread" | "setstretch" | "geometry"
+        | "newgeometry" | "graphicspath" | "AtBeginDocument" | "hypersetup" | "pagestyle" | "thispagestyle"
         | "pagenumbering" | "setlength"
         | "addtolength" | "addcontentsline" | "addtocontents" | "markboth" | "markright"
         | "selectlanguage" | "otherlanguage" | "setmainfont" | "setsansfont" | "setmonofont"
@@ -658,13 +868,16 @@ pub fn is_native(name: &str) -> bool {
         // citations
         | "cite" | "citet" | "citep" | "citealp" | "citealt" | "citeauthor" | "citeyear"
         | "citeyearpar" | "citeonline" | "nocite" | "bibpunct" | "bibliography"
-        | "bibliographystyle" | "bibitem" | "citestyle"
+        | "bibliographystyle" | "bibitem" | "citestyle" | "newblock"
         // glossary / acronyms
         | "newacronym" | "newglossaryentry" | "gls" | "Gls" | "glspl" | "Glspl" | "glslink"
         | "acrshort" | "acrlong" | "acrfull" | "Acrshort" | "Acrlong" | "Acrfull" | "ac" | "acp"
         | "Ac" | "Acp" | "acs" | "acl" | "acf" | "printglossaries" | "printglossary"
         | "printacronyms" | "makeglossaries" | "makeindex" | "glsadd" | "glsreset"
         | "glsunset" | "acrshortpl" | "acrlongpl" | "acrfullpl"
+        | "glsentrylong" | "Glsentrylong" | "glsentrylongpl" | "glsentryshort"
+        | "Glsentryshort" | "glsentryname" | "glsentrytitlecase" | "glsentrydesc"
+        | "glscurrentfieldvalue" | "ifglshasfield"
         // inline text & fonts
         | "textbf" | "textit" | "textsl" | "textsc" | "textsf" | "textrm" | "texttt"
         | "textmd" | "textup" | "emph" | "underline" | "overline" | "sout" | "st" | "uwave"
@@ -672,16 +885,18 @@ pub fn is_native(name: &str) -> bool {
         | "ttfamily" | "bfseries" | "mdseries" | "itshape" | "slshape" | "scshape" | "upshape"
         | "tiny" | "scriptsize" | "footnotesize" | "small" | "normalsize" | "large" | "Large"
         | "LARGE" | "huge" | "Huge" | "centering" | "raggedright" | "raggedleft" | "quad"
-        | "qquad" | "hspace" | "vspace" | "smallskip" | "medskip" | "bigskip" | "noindent"
+        | "qquad" | "hspace" | "hskip" | "vspace" | "smallskip" | "medskip" | "bigskip" | "noindent"
         | "indent" | "par" | "newline" | "linebreak" | "nolinebreak" | "pagebreak"
         | "nopagebreak" | "dotfill" | "hrulefill" | "hfill" | "vfill" | "stretch" | "space"
-        | "nobreakspace" | "textasciitilde" | "textasciicircum" | "textbackslash"
+        | "nobreakspace" | "xspace" | "textasciitilde" | "textasciicircum" | "textbackslash"
         | "textbar" | "textquotedbl" | "textless" | "textgreater" | "textquotesingle"
         | "textemdash" | "textendash" | "textexclamdown" | "textquestiondown" | "textsterling"
         | "textcurrency" | "S" | "P" | "copyright" | "textcopyright" | "textregistered"
         | "texttrademark" | "textbullet" | "dag" | "ddag" | "dots" | "ldots" | "textellipsis"
         | "textperiodcentered" | "ae" | "AE" | "oe" | "OE" | "aa" | "AA" | "o" | "O" | "l"
         | "L" | "ss" | "i" | "j" | "lq" | "rq" | "deg" | "textdegree" | "ensuremath"
+        | "u" | "v" | "H" | "c" | "d" | "b" | "r" | "k" | "t"
+        | "And" | "AND"
         | "sb" | "sp" | "textsubscript" | "textsuperscript" | "oldstylenums"
         | "text" | "mbox" | "makebox" | "fbox" | "framebox" | "raisebox" | "smash" | "phantom"
         | "hphantom" | "vphantom" | "mathstrut" | "strut" | "cong"
@@ -691,9 +906,418 @@ pub fn is_native(name: &str) -> bool {
         | "caption" | "includegraphics" | "footnote" | "footnotemark" | "footnotetext"
         | "url" | "href" | "hyperref" | "nolinkurl" | "path" | "email" | "marginpar"
         | "captionof" | "captionsetup" | "lstset" | "lstinputlisting" | "ContinuedFloat"
+        // tables
+        | "hline" | "toprule" | "midrule" | "bottomrule" | "cmidrule" | "specialrule"
+        | "cline" | "multicolumn" | "multirow" | "makecell" | "cellcolor" | "rowcolor"
+        | "noalign" | "arraybackslash" | "ignorespaces"
         // math delimiters as commands
         | "(" | ")" | "[" | "]"
-    ) || name.chars().all(|c| !c.is_ascii_alphabetic())
+    ) || is_math_native(name)
+        || name.chars().all(|c| !c.is_ascii_alphabetic())
+}
+
+fn is_math_native(name: &str) -> bool {
+    matches!(
+        name,
+        "frac"
+            | "dfrac"
+            | "tfrac"
+            | "cfrac"
+            | "binom"
+            | "dbinom"
+            | "tbinom"
+            | "sqrt"
+            | "left"
+            | "right"
+            | "middle"
+            | "bigl"
+            | "biggl"
+            | "Bigl"
+            | "Biggl"
+            | "big"
+            | "bigg"
+            | "Big"
+            | "Bigg"
+            | "bigr"
+            | "biggr"
+            | "Bigr"
+            | "Biggr"
+            | "overline"
+            | "underline"
+            | "overbrace"
+            | "underbrace"
+            | "boxed"
+            | "hbox"
+            | "mathrm"
+            | "mathnormal"
+            | "textnormal"
+            | "operatorname"
+            | "mathop"
+            | "mathord"
+            | "mathrel"
+            | "mathbin"
+            | "mathopen"
+            | "mathclose"
+            | "mathpunct"
+            | "mathinner"
+            | "mathbf"
+            | "boldsymbol"
+            | "bm"
+            | "pmb"
+            | "mathit"
+            | "mathsf"
+            | "mathsfit"
+            | "mathtt"
+            | "mathcal"
+            | "mathscr"
+            | "mathbb"
+            | "mathfrak"
+            | "rm"
+            | "bf"
+            | "it"
+            | "sf"
+            | "tt"
+            | "cal"
+            | "boldmath"
+            | "unboldmath"
+            | "mathversion"
+            | "mathchoice"
+            | "displaystyle"
+            | "textstyle"
+            | "scriptstyle"
+            | "scriptscriptstyle"
+            | "limits"
+            | "nolimits"
+            | "overset"
+            | "stackrel"
+            | "underset"
+            | "mod"
+            | "bmod"
+            | "pmod"
+            | "not"
+            | "xrightarrow"
+            | "xleftarrow"
+            | "xLeftarrow"
+            | "xRightarrow"
+            | "xLeftrightarrow"
+            | "xhookleftarrow"
+            | "xhookrightarrow"
+            | "xmapsto"
+            | "substack"
+            | "hat"
+            | "widehat"
+            | "tilde"
+            | "widetilde"
+            | "bar"
+            | "vec"
+            | "dot"
+            | "ddot"
+            | "dddot"
+            | "ddddot"
+            | "breve"
+            | "check"
+            | "acute"
+            | "grave"
+            | "mathring"
+            | "sum"
+            | "prod"
+            | "coprod"
+            | "int"
+            | "iint"
+            | "iiint"
+            | "iiiint"
+            | "oint"
+            | "oiint"
+            | "smallint"
+            | "bigcap"
+            | "bigcup"
+            | "bigsqcup"
+            | "bigvee"
+            | "bigwedge"
+            | "bigoplus"
+            | "bigotimes"
+            | "bigodot"
+            | "biguplus"
+            | "sin"
+            | "cos"
+            | "tan"
+            | "cot"
+            | "sec"
+            | "csc"
+            | "arcsin"
+            | "arccos"
+            | "arctan"
+            | "sinh"
+            | "cosh"
+            | "tanh"
+            | "coth"
+            | "log"
+            | "ln"
+            | "lg"
+            | "exp"
+            | "lim"
+            | "liminf"
+            | "limsup"
+            | "sup"
+            | "inf"
+            | "max"
+            | "min"
+            | "arg"
+            | "det"
+            | "dim"
+            | "ker"
+            | "gcd"
+            | "Pr"
+            | "hom"
+            | "injlim"
+            | "projlim"
+            | "varliminf"
+            | "varlimsup"
+            | "alpha"
+            | "beta"
+            | "gamma"
+            | "delta"
+            | "epsilon"
+            | "varepsilon"
+            | "zeta"
+            | "eta"
+            | "theta"
+            | "vartheta"
+            | "iota"
+            | "kappa"
+            | "lambda"
+            | "mu"
+            | "nu"
+            | "xi"
+            | "pi"
+            | "varpi"
+            | "rho"
+            | "varrho"
+            | "sigma"
+            | "varsigma"
+            | "tau"
+            | "upsilon"
+            | "phi"
+            | "varphi"
+            | "chi"
+            | "psi"
+            | "omega"
+            | "Gamma"
+            | "Delta"
+            | "Theta"
+            | "Lambda"
+            | "Xi"
+            | "Pi"
+            | "Sigma"
+            | "Upsilon"
+            | "Phi"
+            | "Psi"
+            | "Omega"
+            | "pm"
+            | "mp"
+            | "times"
+            | "div"
+            | "cdot"
+            | "cdots"
+            | "dotsc"
+            | "dotsb"
+            | "dotso"
+            | "prime"
+            | "circ"
+            | "bullet"
+            | "star"
+            | "ast"
+            | "oplus"
+            | "ominus"
+            | "otimes"
+            | "oslash"
+            | "odot"
+            | "dagger"
+            | "ddagger"
+            | "cap"
+            | "cup"
+            | "uplus"
+            | "sqcap"
+            | "sqcup"
+            | "vee"
+            | "wedge"
+            | "setminus"
+            | "wr"
+            | "diamond"
+            | "bigtriangleup"
+            | "bigtriangledown"
+            | "triangleleft"
+            | "triangleright"
+            | "amalg"
+            | "hbar"
+            | "ell"
+            | "Re"
+            | "Im"
+            | "aleph"
+            | "wp"
+            | "mho"
+            | "hslash"
+            | "beth"
+            | "gimel"
+            | "daleth"
+            | "digamma"
+            | "varkappa"
+            | "emptyset"
+            | "varnothing"
+            | "neg"
+            | "lnot"
+            | "top"
+            | "bot"
+            | "vdash"
+            | "dashv"
+            | "models"
+            | "Vdash"
+            | "prec"
+            | "succ"
+            | "preceq"
+            | "succeq"
+            | "ll"
+            | "gg"
+            | "equiv"
+            | "sim"
+            | "simeq"
+            | "approx"
+            | "propto"
+            | "bowtie"
+            | "smile"
+            | "frown"
+            | "asymp"
+            | "doteq"
+            | "perp"
+            | "parallel"
+            | "nparallel"
+            | "mid"
+            | "nmid"
+            | "nless"
+            | "ngtr"
+            | "leq"
+            | "le"
+            | "geq"
+            | "ge"
+            | "leqslant"
+            | "geqslant"
+            | "neq"
+            | "ne"
+            | "lll"
+            | "ggg"
+            | "lesssim"
+            | "gtrsim"
+            | "lessapprox"
+            | "gtrapprox"
+            | "precsim"
+            | "succsim"
+            | "triangleq"
+            | "circledcirc"
+            | "circledast"
+            | "boxplus"
+            | "boxminus"
+            | "boxtimes"
+            | "lessgtr"
+            | "gtrless"
+            | "in"
+            | "ni"
+            | "notin"
+            | "subset"
+            | "supset"
+            | "subseteq"
+            | "supseteq"
+            | "nsubseteq"
+            | "sqsubset"
+            | "sqsupset"
+            | "sqsubseteq"
+            | "sqsupseteq"
+            | "infty"
+            | "nabla"
+            | "partial"
+            | "forall"
+            | "exists"
+            | "nexists"
+            | "degree"
+            | "angle"
+            | "measuredangle"
+            | "triangle"
+            | "square"
+            | "blacksquare"
+            | "lozenge"
+            | "sphericalangle"
+            | "because"
+            | "therefore"
+            | "vartriangle"
+            | "checkmark"
+            | "complement"
+            | "Bbbk"
+            | "leftarrow"
+            | "gets"
+            | "rightarrow"
+            | "to"
+            | "leftrightarrow"
+            | "Leftarrow"
+            | "Rightarrow"
+            | "Leftrightarrow"
+            | "mapsto"
+            | "hookleftarrow"
+            | "hookrightarrow"
+            | "leftharpoonup"
+            | "leftharpoondown"
+            | "rightharpoonup"
+            | "rightharpoondown"
+            | "rightleftharpoons"
+            | "leftrightharpoons"
+            | "uparrow"
+            | "downarrow"
+            | "updownarrow"
+            | "Uparrow"
+            | "Downarrow"
+            | "Updownarrow"
+            | "nearrow"
+            | "searrow"
+            | "swarrow"
+            | "nwarrow"
+            | "leftleftarrows"
+            | "rightrightarrows"
+            | "leftrightarrows"
+            | "twoheadrightarrow"
+            | "twoheadleftarrow"
+            | "rightarrowtail"
+            | "leftarrowtail"
+            | "looparrowleft"
+            | "looparrowright"
+            | "rightsquigarrow"
+            | "leftsquigarrow"
+            | "leadsto"
+            | "longleftarrow"
+            | "longrightarrow"
+            | "Longleftarrow"
+            | "Longrightarrow"
+            | "longleftrightarrow"
+            | "Longleftrightarrow"
+            | "longmapsto"
+            | "lvert"
+            | "rvert"
+            | "Vert"
+            | "lVert"
+            | "rVert"
+            | "langle"
+            | "rangle"
+            | "lceil"
+            | "rceil"
+            | "lfloor"
+            | "rfloor"
+            | "lbrack"
+            | "rbrack"
+            | "lbrace"
+            | "rbrace"
+            | "backslash"
+            | "lgroup"
+            | "rgroup"
+            | "lmoustache"
+            | "rmoustache"
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1067,6 +1691,9 @@ impl InputStack {
             directory,
         });
     }
+    fn depth(&self) -> usize {
+        self.items.len()
+    }
     fn current_directory(&self) -> Option<&Path> {
         self.items.iter().rev().find_map(|item| match item {
             InItem::Lines {
@@ -1119,6 +1746,7 @@ pub struct Expander<'a> {
     loaded_packages: HashSet<PathBuf>,
     loaded_classes: HashSet<PathBuf>,
     source_directories: Vec<PathBuf>,
+    catcode_scopes: Vec<CatCodeTable>,
     option_contexts: Vec<OptionContext>,
     current_options: Vec<String>,
     document_options: Vec<String>,
@@ -1126,6 +1754,10 @@ pub struct Expander<'a> {
     pending_class_options: HashMap<String, Vec<String>>,
     report_expansion: bool,
     expanded_tokens: usize,
+    expansion_exhausted: bool,
+    definition_step_limit: Option<usize>,
+    definition_output_limit: Option<usize>,
+    last_macro: Option<String>,
 }
 
 /// Drain input stack into a cursor (caller MUST restack the remainder).
@@ -1150,6 +1782,7 @@ impl<'a> Expander<'a> {
             loaded_packages: HashSet::new(),
             loaded_classes: HashSet::new(),
             source_directories: vec![],
+            catcode_scopes: vec![],
             option_contexts: vec![],
             current_options: vec![],
             document_options: vec![],
@@ -1157,12 +1790,23 @@ impl<'a> Expander<'a> {
             pending_class_options: HashMap::new(),
             report_expansion: false,
             expanded_tokens: 0,
+            expansion_exhausted: false,
+            definition_step_limit: None,
+            definition_output_limit: None,
+            last_macro: None,
         }
     }
 
     #[inline]
     fn cats(&self) -> &CatCodeTable {
         &self.st.catcodes
+    }
+
+    fn last_macro_context(&self) -> String {
+        self.last_macro
+            .as_deref()
+            .map(|name| format!("; last macro \\{name}"))
+            .unwrap_or_default()
     }
 
     /// Expand a whole document source (lazy line lexing with live catcodes).
@@ -1189,9 +1833,47 @@ impl<'a> Expander<'a> {
     fn expand_loop(&mut self, input: &mut InputStack, mode: ExpandMode) -> Vec<Token> {
         let mut out: Vec<Token> = Vec::new();
         let mut inhibit_next = false;
-        while let Some(t) = input.pop_tok(self.cats()) {
+        while !self.expansion_exhausted {
+            let output_limit = self
+                .definition_output_limit
+                .unwrap_or(self.st.max_output_tokens);
+            if out.len() > output_limit {
+                let warning = format!(
+                    "macro expansion output stopped after {} tokens{}",
+                    output_limit,
+                    self.last_macro_context()
+                );
+                self.st.warn(warning);
+                self.expansion_exhausted = true;
+                break;
+            }
+            let t = match input.pop_tok(self.cats()) {
+                Some(token) => token,
+                None => break,
+            };
+            self.expanded_tokens += 1;
+            let step_limit = self
+                .definition_step_limit
+                .unwrap_or(self.st.max_expansion_steps);
+            if self.expanded_tokens > step_limit {
+                let warning = format!(
+                    "macro expansion stopped after {} tokens{}; possible recursive macro",
+                    step_limit,
+                    self.last_macro_context()
+                );
+                self.st.warn(warning);
+                self.expansion_exhausted = true;
+                break;
+            }
+            if input.depth() > 4096 {
+                self.st.warn(format!(
+                    "macro expansion input stack exceeded 4096 frames{}; stopped",
+                    self.last_macro_context()
+                ));
+                self.expansion_exhausted = true;
+                break;
+            }
             if self.report_expansion {
-                self.expanded_tokens += 1;
                 self.st.report_progress(self.expanded_tokens);
             }
             match t.clone() {
@@ -1209,12 +1891,20 @@ impl<'a> Expander<'a> {
                         _ => out.push(t),
                     }
                 }
+                Token::Char(_, CatCode::BGroup) => {
+                    self.catcode_scopes.push(self.st.catcodes.clone());
+                    out.push(t);
+                }
+                Token::Char(_, CatCode::EGroup) => {
+                    if let Some(catcodes) = self.catcode_scopes.pop() {
+                        self.st.catcodes = catcodes;
+                    }
+                    out.push(t);
+                }
                 Token::Char(_, cat)
                     if matches!(
                         cat,
-                        CatCode::BGroup
-                            | CatCode::EGroup
-                            | CatCode::MathShift
+                        CatCode::MathShift
                             | CatCode::Alignment
                             | CatCode::Subscript
                             | CatCode::Superscript
@@ -1363,8 +2053,24 @@ impl<'a> Expander<'a> {
                 self.start_conditional(input, cond);
                 return;
             }
-            "ifhmode" | "ifvmode" | "ifinner" | "ifcat" => {
+            "ifhmode" | "ifvmode" | "ifinner" => {
                 let cond = name == "ifhmode" && !self.st.in_preamble;
+                self.start_conditional(input, cond);
+                return;
+            }
+            "ifcat" => {
+                let mut a = input.pop_tok(self.cats());
+                if matches!(a, Some(Token::CtrlSeq(ref n)) if n == "noexpand") {
+                    a = input.pop_tok(self.cats());
+                }
+                let mut b = input.pop_tok(self.cats());
+                if matches!(b, Some(Token::CtrlSeq(ref n)) if n == "noexpand") {
+                    b = input.pop_tok(self.cats());
+                }
+                let cond = match (&a, &b) {
+                    (Some(a), Some(b)) => ifcat_code(self.st, a) == ifcat_code(self.st, b),
+                    _ => false,
+                };
                 self.start_conditional(input, cond);
                 return;
             }
@@ -1412,20 +2118,32 @@ impl<'a> Expander<'a> {
                 return;
             }
             "ifx" => {
-                let a = input.pop_tok(self.cats());
-                let b = input.pop_tok(self.cats());
+                let mut a = input.pop_tok(self.cats());
+                if matches!(a, Some(Token::CtrlSeq(ref n)) if n == "noexpand") {
+                    a = input.pop_tok(self.cats());
+                }
+                let mut b = input.pop_tok(self.cats());
+                if matches!(b, Some(Token::CtrlSeq(ref n)) if n == "noexpand") {
+                    b = input.pop_tok(self.cats());
+                }
                 let cond = match (&a, &b) {
                     (Some(Token::CtrlSeq(x)), Some(Token::CtrlSeq(y))) => {
                         if x == y {
                             true
                         } else {
-                            match (self.st.defs.get(x), self.st.defs.get(y)) {
-                                (None, None) => false,
-                                (Some(mx), Some(my)) => {
-                                    std::mem::discriminant(mx) == std::mem::discriminant(my)
-                                        && format!("{:?}", mx) == format!("{:?}", my)
+                            let native_x = native_command_name(self.st, x);
+                            let native_y = native_command_name(self.st, y);
+                            if native_x.is_some() || native_y.is_some() {
+                                native_x == native_y
+                            } else {
+                                match (self.st.defs.get(x), self.st.defs.get(y)) {
+                                    (None, None) => true,
+                                    (Some(mx), Some(my)) => {
+                                        std::mem::discriminant(mx) == std::mem::discriminant(my)
+                                            && format!("{:?}", mx) == format!("{:?}", my)
+                                    }
+                                    _ => false,
                                 }
-                                _ => false,
                             }
                         }
                     }
@@ -1576,6 +2294,16 @@ impl<'a> Expander<'a> {
             self.do_catcode(input);
             return;
         }
+        if matches!(name, "begingroup" | "bgroup") {
+            self.catcode_scopes.push(self.st.catcodes.clone());
+            return;
+        }
+        if matches!(name, "endgroup" | "egroup") {
+            if let Some(catcodes) = self.catcode_scopes.pop() {
+                self.st.catcodes = catcodes;
+            }
+            return;
+        }
         if name == "makeatletter" {
             self.st.catcodes.insert('@', 11);
             return;
@@ -1669,6 +2397,35 @@ impl<'a> Expander<'a> {
             self.do_atifundefined(input);
             return;
         }
+        if matches!(name, "@firstofone" | "@firstoftwo" | "@secondoftwo") {
+            let first = self.scan_undelimited(input);
+            if name != "@firstofone" {
+                let second = self.scan_undelimited(input);
+                input.push_all(if name == "@firstoftwo" {
+                    &first
+                } else {
+                    &second
+                });
+            } else {
+                input.push_all(&first);
+            }
+            return;
+        }
+        if matches!(name, "@gobble" | "@gobbletwo") {
+            let _ = self.scan_undelimited(input);
+            if name == "@gobbletwo" {
+                let _ = self.scan_undelimited(input);
+            }
+            return;
+        }
+        if name == "@ifblank" {
+            let value = self.scan_undelimited(input);
+            let true_branch = self.scan_undelimited(input);
+            let false_branch = self.scan_undelimited(input);
+            let blank = value.iter().all(|token| matches!(token, Token::Space));
+            input.push_all(if blank { &true_branch } else { &false_branch });
+            return;
+        }
         if name == "@namedef" {
             let mut cur = cursor_from_stack(input, self.cats());
             let g = cur.read_group();
@@ -1745,7 +2502,9 @@ impl<'a> Expander<'a> {
         let meaning = match self.st.defs.get(name).cloned() {
             Some(m) => m,
             None => {
-                out.push(Token::CtrlSeq(name.to_string()));
+                if !self.do_gloss_semantic(input, name) {
+                    out.push(Token::CtrlSeq(name.to_string()));
+                }
                 return;
             }
         };
@@ -1758,14 +2517,14 @@ impl<'a> Expander<'a> {
                 out.push(t);
             }
             Meaning::Let(inner) => match *inner {
-                Meaning::Macro(m) => self.expand_macro(input, out, m, mode),
+                Meaning::Macro(m) => self.expand_macro(input, m, mode, name),
                 _ => out.push(Token::CtrlSeq(name.to_string())),
             },
             Meaning::Macro(m) => {
                 if mode == ExpandMode::Edef && !m.expand_in_edef {
                     out.push(Token::CtrlSeq(name.to_string()));
                 } else {
-                    self.expand_macro(input, out, m, mode);
+                    self.expand_macro(input, m, mode, name);
                 }
             }
         }
@@ -1832,13 +2591,8 @@ impl<'a> Expander<'a> {
         }
     }
 
-    fn expand_macro(
-        &mut self,
-        input: &mut InputStack,
-        out: &mut Vec<Token>,
-        m: Macro,
-        mode: ExpandMode,
-    ) {
+    fn expand_macro(&mut self, input: &mut InputStack, m: Macro, _mode: ExpandMode, name: &str) {
+        self.last_macro = Some(name.to_string());
         let mut args: Vec<Vec<Token>> = Vec::with_capacity(m.params.len());
         for p in &m.params {
             match p {
@@ -1883,8 +2637,7 @@ impl<'a> Expander<'a> {
             }
         }
         let produced = self.substitute(&m.replacement, &args);
-        let expanded = self.expand_mode(produced, mode);
-        out.extend(expanded);
+        input.push_all(&produced);
     }
 
     fn substitute(&mut self, repl: &[Token], args: &[Vec<Token>]) -> Vec<Token> {
@@ -1893,6 +2646,11 @@ impl<'a> Expander<'a> {
         while i < repl.len() {
             match &repl[i] {
                 Token::Char('#', CatCode::Parameter) => {
+                    if matches!(repl.get(i + 1), Some(Token::Char('#', CatCode::Parameter))) {
+                        out.push(Token::Char('#', CatCode::Parameter));
+                        i += 2;
+                        continue;
+                    }
                     if let Some(Token::Char(d, _)) = repl.get(i + 1) {
                         if d.is_ascii_digit() {
                             let n = (*d as u8 - b'0') as usize;
@@ -2134,6 +2892,168 @@ impl<'a> Expander<'a> {
         }
     }
 
+    fn do_gloss_semantic(&mut self, input: &mut InputStack, name: &str) -> bool {
+        match name {
+            "newacronym" => {
+                let optional =
+                    if matches!(self.take_spaces_and_peek(input), Some(Token::Char('[', _))) {
+                        Some(self.scan_bracket(input))
+                    } else {
+                        None
+                    };
+                let label = detokenize(&self.scan_undelimited(input)).trim().to_string();
+                let short = self.scan_undelimited(input);
+                let long = self.scan_undelimited(input);
+                let mut entry = GlossEntry {
+                    short: detokenize(&short),
+                    long: detokenize(&long),
+                    first: None,
+                    short_plural: None,
+                    long_plural: None,
+                    description: None,
+                    used: false,
+                    is_acronym: true,
+                    fields: HashMap::new(),
+                };
+                for (field, value) in [
+                    ("short", short.clone()),
+                    ("text", short),
+                    ("name", string_tokens(&entry.short)),
+                    ("long", long),
+                ] {
+                    entry.fields.insert(field.to_string(), value);
+                }
+                if let Some(options) = optional {
+                    for (key, value) in gloss_key_values(&options) {
+                        let text = detokenize(&value);
+                        match key.as_str() {
+                            "shortplural" => entry.short_plural = Some(text.clone()),
+                            "longplural" => entry.long_plural = Some(text.clone()),
+                            "first" => entry.first = Some(text.clone()),
+                            "description" => entry.description = Some(text.clone()),
+                            _ => {}
+                        }
+                        entry
+                            .fields
+                            .insert(canonical_gloss_field(&key).to_string(), value);
+                    }
+                }
+                self.st.gloss.entries.insert(label, entry);
+            }
+            "newglossaryentry" => {
+                let label = detokenize(&self.scan_undelimited(input)).trim().to_string();
+                let body = self.scan_undelimited(input);
+                let values = gloss_key_values(&body);
+                let field = |name: &str| {
+                    values
+                        .iter()
+                        .find(|(key, _)| canonical_gloss_field(key) == name)
+                        .map(|(_, value)| value.clone())
+                };
+                let name_tokens = field("name").unwrap_or_default();
+                let long = field("long").unwrap_or_else(|| name_tokens.clone());
+                let short = field("short").unwrap_or_else(|| long.clone());
+                let description = field("description");
+                let mut entry = GlossEntry {
+                    short: detokenize(&short),
+                    long: detokenize(&long),
+                    first: field("first").map(|value| detokenize(&value)),
+                    short_plural: field("shortplural").map(|value| detokenize(&value)),
+                    long_plural: field("plural").map(|value| detokenize(&value)),
+                    description: description.as_ref().map(|value| detokenize(value)),
+                    used: false,
+                    is_acronym: false,
+                    fields: HashMap::new(),
+                };
+                entry.fields.insert("name".into(), name_tokens);
+                entry.fields.insert("short".into(), short);
+                entry.fields.insert("long".into(), long);
+                if let Some(description) = description {
+                    entry.fields.insert("description".into(), description);
+                }
+                for (key, value) in values {
+                    entry
+                        .fields
+                        .insert(canonical_gloss_field(&key).to_string(), value);
+                }
+                self.st.gloss.entries.insert(label, entry);
+            }
+            "ifglshasfield" => {
+                let field = detokenize(&self.scan_undelimited(input)).trim().to_string();
+                let label = detokenize(&self.scan_undelimited(input)).trim().to_string();
+                let value = self
+                    .st
+                    .gloss
+                    .entries
+                    .get(&label)
+                    .and_then(|entry| entry.field(&field))
+                    .cloned();
+                self.st.gloss.current_field_value = Some(value.clone().unwrap_or_default());
+                self.start_conditional(input, value.is_some());
+            }
+            "glscurrentfieldvalue" => {
+                let value = self
+                    .st
+                    .gloss
+                    .current_field_value
+                    .clone()
+                    .unwrap_or_default();
+                input.push_all(&value);
+            }
+            "glsentrylong" | "Glsentrylong" | "glsentrylongpl" | "glsentryshort"
+            | "Glsentryshort" | "glsentryname" | "glsentrytitlecase" | "glsentrydesc" => {
+                let label = detokenize(&self.scan_undelimited(input)).trim().to_string();
+                let field = if name == "glsentrytitlecase" {
+                    detokenize(&self.scan_undelimited(input)).trim().to_string()
+                } else {
+                    match name {
+                        "glsentrylongpl" => "longplural",
+                        "glsentryshort" | "Glsentryshort" => "short",
+                        "glsentryname" => "name",
+                        "glsentrydesc" => "description",
+                        _ => "long",
+                    }
+                    .to_string()
+                };
+                let value = self
+                    .st
+                    .gloss
+                    .entries
+                    .get(&label)
+                    .and_then(|entry| entry.field(&field))
+                    .cloned();
+                let mut value = match value {
+                    Some(value) => value,
+                    None if field == "longplural" => {
+                        let mut value = self
+                            .st
+                            .gloss
+                            .entries
+                            .get(&label)
+                            .and_then(|entry| entry.field("long"))
+                            .cloned()
+                            .unwrap_or_else(|| string_tokens(&label));
+                        value.push(Token::Char('s', CatCode::Letter));
+                        value
+                    }
+                    None => {
+                        self.st.warn(format!(
+                            "glossary field `{}` for `{}` is undefined; using the key",
+                            field, label
+                        ));
+                        string_tokens(&label)
+                    }
+                };
+                if name.starts_with('G') || name == "glsentrytitlecase" {
+                    capitalize_gloss_tokens(&mut value);
+                }
+                input.push_all(&value);
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn do_let(&mut self, input: &mut InputStack) {
         while matches!(input.peek_tok(self.cats()), Some(Token::Space)) {
             input.pop_tok(self.cats());
@@ -2153,17 +3073,10 @@ impl<'a> Expander<'a> {
         }
         match input.pop_tok(self.cats()) {
             Some(Token::CtrlSeq(src)) => {
-                let meaning = match self.st.defs.get(&src).cloned() {
-                    Some(m) => m,
-                    None => {
-                        if is_native(&src) {
-                            Meaning::Native
-                        } else {
-                            Meaning::LetToken(Token::CtrlSeq(src))
-                        }
-                    }
+                match command_meaning(self.st, &src) {
+                    Some(meaning) => self.st.defs.insert(target, meaning),
+                    None => self.st.defs.remove(&target),
                 };
-                self.st.defs.insert(target, meaning);
             }
             Some(t) => {
                 self.st.defs.insert(target, Meaning::LetToken(t));
@@ -2185,35 +3098,25 @@ impl<'a> Expander<'a> {
             }
             None => return,
         };
-        while matches!(input.peek_tok(self.cats()), Some(Token::Space)) {
-            input.pop_tok(self.cats());
-        }
         let c = input.pop_tok(self.cats());
         if let Some(ct) = c.clone() {
             match ct {
                 Token::CtrlSeq(src) => {
-                    let meaning = match self.st.defs.get(&src).cloned() {
-                        Some(m) => m,
-                        None => {
-                            if is_native(&src) {
-                                Meaning::Native
-                            } else {
-                                Meaning::LetToken(Token::CtrlSeq(src))
-                            }
-                        }
+                    match command_meaning(self.st, &src) {
+                        Some(meaning) => self.st.defs.insert(a, meaning),
+                        None => self.st.defs.remove(&a),
                     };
-                    self.st.defs.insert(a, meaning);
                 }
                 t => {
                     self.st.defs.insert(a, Meaning::LetToken(t));
                 }
             }
         }
-        if !b.is_empty() {
-            input.push(Token::CtrlSeq(b));
-        }
         if let Some(ct) = c {
             input.push(ct);
+        }
+        if !b.is_empty() {
+            input.push(Token::CtrlSeq(b));
         }
     }
 
@@ -2560,7 +3463,14 @@ impl<'a> Expander<'a> {
                     .unwrap_or_default(),
             );
             options.extend(explicit_options.iter().cloned());
-            self.expand_definition_file(&path, options, out, "package");
+            if !self.expand_definition_file(&path, options, "package")
+                && is_builtin_package(package)
+            {
+                self.st.warn(format!(
+                    "using built-in semantic fallback for package {}",
+                    package
+                ));
+            }
         }
     }
 
@@ -2626,26 +3536,27 @@ impl<'a> Expander<'a> {
             }
         };
         if self.loaded_classes.insert(path.clone()) {
-            self.expand_definition_file(&path, options, out, "class");
+            let _ = self.expand_definition_file(&path, options, "class");
         }
     }
 
-    fn expand_definition_file(
-        &mut self,
-        path: &Path,
-        options: Vec<String>,
-        out: &mut Vec<Token>,
-        kind: &str,
-    ) {
+    fn expand_definition_file(&mut self, path: &Path, options: Vec<String>, kind: &str) -> bool {
         let src = match std::fs::read_to_string(path) {
             Ok(src) => src,
             Err(_) => {
                 self.st
                     .warn(format!("cannot read {} {}", kind, path.display()));
-                return;
+                return false;
             }
         };
-        let previous_at = cat_of(self.cats(), '@');
+        let snapshot = self.st.clone();
+        let step_checkpoint = self.expanded_tokens;
+        let previous_step_limit = self
+            .definition_step_limit
+            .replace(step_checkpoint + 100_000);
+        let previous_output_limit = self.definition_output_limit.replace(100_000);
+        let previous_catcodes = self.st.catcodes.clone();
+        let scope_checkpoint = self.catcode_scopes.len();
         self.st.catcodes.insert('@', 11);
         let directory = path.parent().unwrap_or(Path::new(".")).to_path_buf();
         let mut file_input = InputStack::with_source_at(&src, Some(directory.clone()));
@@ -2654,11 +3565,40 @@ impl<'a> Expander<'a> {
             supplied: options,
             ..OptionContext::default()
         });
-        let expanded = self.expand_loop(&mut file_input, ExpandMode::Normal);
+        let _ = self.expand_loop(&mut file_input, ExpandMode::Normal);
         self.option_contexts.pop();
         self.source_directories.pop();
-        self.st.catcodes.insert('@', previous_at);
-        out.extend(expanded);
+        self.definition_step_limit = previous_step_limit;
+        self.definition_output_limit = previous_output_limit;
+        if self.expansion_exhausted {
+            *self.st = snapshot;
+            self.catcode_scopes.truncate(scope_checkpoint);
+            self.expanded_tokens = step_checkpoint;
+            self.expansion_exhausted = false;
+            self.st.warn(format!(
+                "{} {} exceeded the expansion budget; restored state and discarded its output",
+                kind,
+                path.display()
+            ));
+            return false;
+        }
+        let native_names: Vec<String> = self
+            .st
+            .defs
+            .keys()
+            .filter(|name| is_native(name))
+            .cloned()
+            .collect();
+        for name in native_names {
+            if let Some(meaning) = snapshot.defs.get(&name) {
+                self.st.defs.insert(name, meaning.clone());
+            } else {
+                self.st.defs.remove(&name);
+            }
+        }
+        self.st.catcodes = previous_catcodes;
+        self.catcode_scopes.truncate(scope_checkpoint);
+        true
     }
 
     fn do_declare_option(&mut self, input: &mut InputStack) {
@@ -2840,28 +3780,22 @@ impl<'a> Expander<'a> {
             _ => return false,
         };
         let edef = matches!(name, "edef" | "xdef");
-        let mut cur = cursor_from_stack(input, self.cats());
-        cur.skip_spaces();
-        if matches!(cur.peek(), Some(Token::Char('*', _))) {
-            cur.pos += 1;
+        if matches!(self.take_spaces_and_peek(input), Some(Token::Char('*', _))) {
+            let _ = input.pop_tok(self.cats());
         }
-        let cmd_name = {
-            cur.skip_spaces();
-            match cur.peek() {
-                Some(Token::CtrlSeq(_)) => match cur.next() {
-                    Some(Token::CtrlSeq(n)) => n,
-                    _ => return true,
-                },
-                Some(t) if t.is_bgroup() => {
-                    // \newcommand{\foo} style: command name wrapped in braces.
-                    let inner = cur.read_group();
-                    match inner.first() {
-                        Some(Token::CtrlSeq(n)) => n.clone(),
-                        _ => return true,
-                    }
-                }
+        let cmd_name = match self.take_spaces_and_peek(input) {
+            Some(Token::CtrlSeq(_)) => match input.pop_tok(self.cats()) {
+                Some(Token::CtrlSeq(n)) => n,
                 _ => return true,
+            },
+            Some(t) if t.is_bgroup() => {
+                let inner = self.scan_undelimited(input);
+                match inner.first() {
+                    Some(Token::CtrlSeq(n)) => n.clone(),
+                    _ => return true,
+                }
             }
+            _ => return true,
         };
 
         let mut params: Vec<Param> = vec![];
@@ -2870,23 +3804,32 @@ impl<'a> Expander<'a> {
         match kind {
             "def" => {
                 let mut ptext = vec![];
-                while let Some(t) = cur.peek() {
+                while let Some(t) = input.peek_tok(self.cats()) {
                     if t.is_bgroup() {
                         break;
                     }
-                    ptext.push(t.clone());
-                    cur.pos += 1;
+                    let _ = input.pop_tok(self.cats());
+                    ptext.push(t);
                 }
                 params = parse_param_text(&ptext);
-                replacement = cur.read_group();
-                normalize_hashes(&mut replacement);
+                replacement = self.scan_undelimited(input);
             }
             "newcommand" => {
-                let nargs = cur
-                    .read_optional()
-                    .map(|v| detokenize(&v).trim().parse().unwrap_or(0))
-                    .unwrap_or(0);
-                let optdefault = cur.read_optional();
+                let nargs = if matches!(self.take_spaces_and_peek(input), Some(Token::Char('[', _)))
+                {
+                    detokenize(&self.scan_bracket(input))
+                        .trim()
+                        .parse()
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let optdefault =
+                    if matches!(self.take_spaces_and_peek(input), Some(Token::Char('[', _))) {
+                        Some(self.scan_bracket(input))
+                    } else {
+                        None
+                    };
                 for i in 0..nargs {
                     if i == 0 {
                         if let Some(d) = &optdefault {
@@ -2896,18 +3839,19 @@ impl<'a> Expander<'a> {
                     }
                     params.push(Param::Undelimited);
                 }
-                replacement = cur.read_group();
+                replacement = self.scan_undelimited(input);
             }
             "xparse" => {
-                let spec = detokenize(&cur.read_group());
+                let spec = detokenize(&self.scan_undelimited(input));
                 params = parse_xparse_spec(&spec);
-                replacement = cur.read_group();
+                replacement = self.scan_undelimited(input);
             }
             _ => {}
         }
-        restack(input, &cur);
-        if is_native(&cmd_name) {
-            return true;
+        if cmd_name == "baselinestretch" {
+            if let Ok(stretch) = detokenize(&replacement).trim().parse::<f64>() {
+                self.st.line_stretch = stretch.max(0.1);
+            }
         }
 
         let mut mac = Macro {
@@ -2972,24 +3916,6 @@ fn parse_param_text(ptext: &[Token]) -> Vec<Param> {
         }
     }
     params
-}
-
-/// Collapse ## to # in a replacement text being defined.
-fn normalize_hashes(toks: &mut Vec<Token>) {
-    let mut out = Vec::with_capacity(toks.len());
-    let mut i = 0;
-    while i < toks.len() {
-        if matches!(toks[i], Token::Char('#', CatCode::Parameter))
-            && matches!(toks.get(i + 1), Some(Token::Char('#', CatCode::Parameter)))
-        {
-            out.push(Token::Char('#', CatCode::Parameter));
-            i += 2;
-        } else {
-            out.push(toks[i].clone());
-            i += 1;
-        }
-    }
-    *toks = out;
 }
 
 fn parse_xparse_spec(spec: &str) -> Vec<Param> {
@@ -3090,7 +4016,7 @@ fn find_input_file_at(
     } else {
         name.to_string()
     };
-    let file = PathBuf::from(n);
+    let file = PathBuf::from(&n);
     let mut candidates = vec![];
     if file.is_absolute() {
         candidates.push(file.clone());
@@ -3108,7 +4034,23 @@ fn find_input_file_at(
         }
     }
     candidates.push(PathBuf::from(name));
-    candidates.into_iter().find(|p| p.is_file())
+    if let Some(path) = candidates.into_iter().find(|p| p.is_file()) {
+        return Some(path);
+    }
+
+    let output = std::process::Command::new("kpsewhich").arg(&n).output();
+    match output {
+        Ok(output) if output.status.success() => {
+            let located = String::from_utf8_lossy(&output.stdout);
+            let path = PathBuf::from(located.trim());
+            if path.is_file() {
+                Some(path)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 fn split_options(options: &str) -> Vec<String> {
@@ -3281,6 +4223,36 @@ mod tests {
     }
 
     #[test]
+    fn futurelet_preserves_lookahead_order_and_ifcat_uses_assigned_meaning() {
+        let mut st = State::new();
+        let out = run_src(
+            &mut st,
+            r"\makeatletter\def\inspect{\ifcat\noexpand\@let@token @\expandafter\@firstoftwo\else\expandafter\@secondoftwo\fi{letter}{other}}\futurelet\@let@token\inspect A\futurelet\@let@token\inspect 1",
+        );
+        assert_eq!(out, "letterAother1");
+    }
+
+    #[test]
+    fn let_and_ifx_distinguish_primitives_from_undefined_commands() {
+        let mut st = State::new();
+        let out = run_src(
+            &mut st,
+            r"\makeatletter\let\foo\relax\ifx\foo\relax primitive\else wrong\fi\let\doclatexundefined\@undefined\ifx\doclatexundefined\@undefined undefined\else wrong\fi\ifx\let\@undefined wrong\else distinct\fi",
+        );
+        assert_eq!(out, "primitiveundefineddistinct");
+    }
+
+    #[test]
+    fn latex_blank_branch_selects_without_recursive_macro_expansion() {
+        let mut st = State::new();
+        let out = run_src(
+            &mut st,
+            r"\makeatletter\@ifblank{ }{empty}{nonempty}\@ifblank{x}{empty}{nonempty}",
+        );
+        assert_eq!(out, "emptynonempty");
+    }
+
+    #[test]
     fn edef_freezes() {
         let mut st = State::new();
         run(&mut st, r"\def\inner{I}");
@@ -3365,7 +4337,11 @@ mod tests {
             r"\ProvidesPackage{parent}[2026/01/01]
 \newcommand{\parent@inner}[1]{Inner:#1}
 \newcommand{\fromparent}[1]{\parent@inner{#1}}
-\RequirePackage{child}",
+\RequirePackage{child}
+\renewcommand{\title}[1]{Broken:#1}
+\renewcommand{\min}{BrokenMin}
+\renewcommand{\frac}[2]{BrokenFrac#1#2}
+stray package text $",
         )
         .unwrap();
         std::fs::write(
@@ -3378,7 +4354,7 @@ mod tests {
 
         let parent = dir.join("parent").display().to_string();
         let source = format!(
-            "\\usepackage[option]{{{0},{0}}}\\fromparent{{X}}\\fromchild{{Y}}\\fromchild[Z]{{Y}}",
+            "\\usepackage[option]{{{0},{0}}}\\fromparent{{X}}\\fromchild{{Y}}\\fromchild[Z]{{Y}}\\title{{Working}}\\min\\frac{{A}}{{B}}",
             parent
         );
         let mut st = State::new();
@@ -3389,17 +4365,21 @@ mod tests {
         assert!(out.contains("C(Y)/Z"), "got {}", out);
         assert!(!out.contains("ProvidesPackage"), "got {}", out);
         assert!(!out.contains("2026/01/01"), "got {}", out);
+        assert!(!out.contains("stray package text"), "got {}", out);
+        assert!(out.contains("\\title{Working}"), "got {}", out);
+        assert!(!out.contains("Broken"), "got {}", out);
+        assert!(out.contains("\\min\\frac{A}{B}"), "got {}", out);
         assert_eq!(cat_of(&st.catcodes, '@'), 12);
         assert!(st.warnings.is_empty(), "got {:?}", st.warnings);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn missing_custom_package_warns_but_builtin_does_not() {
+    fn missing_custom_package_warns() {
         let mut st = State::new();
         let _ = run_src(
             &mut st,
-            r"\usepackage{amsmath,hyperref}\RequirePackage{definitely_missing_doclatex_package}",
+            r"\RequirePackage{definitely_missing_doclatex_package}",
         );
         assert_eq!(st.warnings.len(), 1, "got {:?}", st.warnings);
         assert!(st.warnings[0].contains("definitely_missing_doclatex_package"));
@@ -3498,11 +4478,11 @@ mod tests {
     }
 
     #[test]
-    fn missing_custom_class_warns_but_builtin_does_not() {
+    fn missing_custom_class_warns() {
         let mut st = State::new();
         let _ = run_src(
             &mut st,
-            r"\documentclass{article}\LoadClass{report}\documentclass{definitely_missing_doclatex_class}",
+            r"\documentclass{definitely_missing_doclatex_class}",
         );
         assert_eq!(st.warnings.len(), 1, "got {:?}", st.warnings);
         assert!(st.warnings[0].contains("definitely_missing_doclatex_class"));
@@ -3527,14 +4507,68 @@ mod tests {
     }
 
     #[test]
-    fn package_redefinitions_preserve_native_structure_commands() {
+    fn baselinestretch_definitions_update_word_line_spacing_state() {
+        let mut st = State::new();
+        let out = run_src(
+            &mut st,
+            r"\newcommand{\setstretch}[1]{\def\baselinestretch{#1}}\setstretch{2.0}",
+        );
+        assert!(out.is_empty(), "got {}", out);
+        assert!((st.line_stretch - 2.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn semantic_commands_can_be_redefined_like_tex_macros() {
         let mut st = State::new();
         let out = run_src(
             &mut st,
             r"\renewcommand{\maketitle}{Broken}\renewcommand{\section}{Broken}\maketitle\section{Working}",
         );
-        assert!(out.contains("\\maketitle"), "got {}", out);
-        assert!(out.contains("\\section{Working}"), "got {}", out);
-        assert!(!out.contains("Broken"), "got {}", out);
+        assert_eq!(out.matches("Broken").count(), 2, "got {}", out);
+        assert!(!out.contains("\\maketitle"), "got {}", out);
+        assert!(!out.contains("\\section"), "got {}", out);
+        assert!(out.contains("Working"), "got {}", out);
+    }
+
+    #[test]
+    fn recursive_macros_hit_a_configurable_limit_without_recursing_the_rust_stack() {
+        let mut st = State::new();
+        st.max_expansion_steps = 100;
+        let out = run_src(&mut st, r"\def\loopmacro{\loopmacro}\loopmacro");
+        assert!(out.is_empty(), "got {}", out);
+        assert!(st
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("possible recursive macro")));
+    }
+
+    #[test]
+    fn catcode_changes_are_local_to_groups() {
+        let mut st = State::new();
+        let out = run_src(
+            &mut st,
+            r"{\catcode`\t=12}Title \begingroup\catcode`\Q=3\endgroup\title{X}",
+        );
+        assert_eq!(cat_of(&st.catcodes, 't'), 11);
+        assert_eq!(cat_of(&st.catcodes, 'Q'), 11);
+        assert!(out.contains("Title"), "got {}", out);
+        assert!(out.contains("\\title{X}"), "got {}", out);
+    }
+
+    #[test]
+    fn nested_definitions_preserve_inner_parameter_tokens() {
+        let mut st = State::new();
+        let out = run_src(
+            &mut st,
+            r"\def\maker#1{\def\inner##1{#1:##1}\inner}\maker{outer}{inner}",
+        );
+        assert_eq!(out, "outer:inner");
+    }
+
+    #[test]
+    fn macro_replacement_rejoins_the_input_before_following_tokens() {
+        let mut st = State::new();
+        let out = run_src(&mut st, r"\def\a{\def\b{B}\b}\def\c{C}\a\c");
+        assert_eq!(out, "BC");
     }
 }
