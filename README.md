@@ -178,17 +178,17 @@ Unsupported control sequences are generally discarded with a warning, while read
 
 ## Development
 
-Run the 82 unit tests and formatting check from the repository root:
+Run the 82 unit tests, two example-based integration tests, and formatting check from the repository root:
 
 ```sh
 cargo test
 cargo fmt --check
 ```
 
-When the local real-paper fixture is available under `target/release/test`, also run its ignored end-to-end test. This compiles `main.tex`, checks that `\graphicspath{{figures/}}` resolves all eight PDF figures, and verifies the `tfcad.bst` citations and bibliography in the resulting DOCX:
+The integration tests read only checked-in sources and assets from `examples/`. They compile both the demo and the multi-file Attention paper in temporary directories and verify expected document text and embedded graphics. Run them independently with:
 
 ```sh
-cargo test --test real_paper -- --ignored
+cargo test --test examples
 ```
 
 The implementation is a single Rust binary crate. Its main stages are `token.rs` (lexing), `engine.rs` (macro expansion and class/package loading), `parse.rs` (document semantics), `math.rs` (OMML), `bib.rs` (bibliographies and style fallback), `bst.rs` (BibTeX style interpreter), `aux.rs` (two-pass data), and `docx.rs` (OOXML/DOCX output).

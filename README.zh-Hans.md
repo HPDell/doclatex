@@ -178,17 +178,17 @@ cargo run -- "$tmpdir/demo.tex" --output "$tmpdir/result.docx"
 
 ## 开发
 
-在仓库根目录运行 82 项单元测试和格式检查：
+在仓库根目录运行 82 项单元测试、2 项基于示例的集成测试和格式检查：
 
 ```sh
 cargo test
 cargo fmt --check
 ```
 
-如果 `target/release/test` 下已有本地真实论文案例，还应显式运行其端到端测试。该测试会编译 `main.tex`，检查 `\graphicspath{{figures/}}` 能否解析全部 8 张 PDF 图片，并验证生成 DOCX 中由 `tfcad.bst` 控制的引文和参考文献：
+集成测试只读取 `examples/` 中已提交的源码和资源，会在临时目录中编译精简示例与多文件 Attention 论文，并验证生成的文本和嵌入图片。可使用以下命令单独运行：
 
 ```sh
-cargo test --test real_paper -- --ignored
+cargo test --test examples
 ```
 
 项目采用单一 Rust 二进制 crate。主要阶段包括 `token.rs`（词法分析）、`engine.rs`（宏展开及文档类/宏包加载）、`parse.rs`（文档语义）、`math.rs`（OMML）、`bib.rs`（参考文献及样式回退）、`bst.rs`（BibTeX 样式解释器）、`aux.rs`（两遍编译数据）和 `docx.rs`（OOXML/DOCX 输出）。

@@ -32,7 +32,7 @@ All Rust code is under `src/` and is wired together as private modules of the bi
 - `src/bst.rs`: bounded interpreter for BibTeX bibliography-style stack programs. It executes local `.bst` files to control entry sorting, names, citation labels, and formatted `.bbl` content, with warnings and built-in fallback handled by `bib.rs`.
 - `src/docx.rs`: OOXML string generation and ZIP packaging. It writes the document, relationships, styles, numbering, footnotes, settings, properties, content types, and media parts. Cross-references, equation sequence numbers, and the table of contents use Word fields with cached text.
 
-Unit tests are inline `#[cfg(test)]` modules in the source files. `tests/real_paper.rs` contains an ignored end-to-end test for the locally available `target/release/test/main.tex` paper and its assets; it verifies that `\graphicspath{{figures/}}` resolves all eight referenced PDF figures.
+Unit tests are inline `#[cfg(test)]` modules in the source files. `tests/examples.rs` contains two end-to-end tests whose LaTeX inputs and assets come only from `examples/`: the compact demo and the multi-file *Attention Is All You Need* project. Each test copies the examples to a unique temporary directory before invoking the CLI, so checked-in `.aux` and `.docx` outputs are not modified.
 
 `examples/demo.tex` is the compact feature demonstration. It uses `refs.bib`, `pixel.png`, and `vector.pdf`; its checked-in `demo.aux` and `demo.docx` are example outputs, not automatically compared golden files. `examples/attention-is-all-you-need/` is a larger multi-file example with a custom `.sty`, local graphics, recursive `\input` files, and a checked-in `.docx`.
 
@@ -120,13 +120,11 @@ cargo fmt --check
 
 There are currently 82 unit tests, all in `src/main.rs`'s module tree. They cover lexer behavior, macro expansion, recursive class/package loading, expansion rollback, native-command restoration, category-code grouping, counters, math OMML fragments, parser edge cases, text accents and glue consumption, context-sensitive `xspace` spacing, image lookup through `\graphicspath`, image sizing, auxiliary data, manual-bibliography preservation across passes, citation optional arguments, bibliography formatting, bounded BST execution (including conditionals, loops, sorting, name formatting, and missing fields), and Word style selection.
 
-The real-paper integration test is ignored by default because its fixture is a local, untracked project. When `target/release/test/main.tex` and its assets are available, run:
+The integration tests run by default and read only from `examples/`. They compile both the demo and the multi-file Attention paper through the actual CLI, check expected text and graphics in the generated DOCX packages, and remove their temporary copies after completion. Run them independently with:
 
 ```sh
-cargo test --test real_paper -- --ignored
+cargo test --test examples
 ```
-
-The test invokes the actual CLI, checks for graphics/PDF conversion and BST fallback failures, requires all eight images in the generated DOCX, verifies context-sensitive `xspace` output, and checks the real `tfcad.bst` author-year citations and all 35 bibliography entries. Its temporary output is removed after success.
 
 Run a focused test by its full test name or a substring, for example:
 
