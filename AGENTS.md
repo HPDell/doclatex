@@ -13,7 +13,8 @@ The repository is a single Cargo binary package using Rust edition 2021. There i
 - `Cargo.toml`: package metadata, the sole direct dependency, and Cargo profiles. Development builds disable debuginfo; release builds use `opt-level = 2` and no debuginfo.
 - `Cargo.lock`: tracked dependency lockfile; keep it updated when dependencies change.
 - `.gitignore`: ignores only `/target`. Example `.aux` and `.docx` files are tracked, not globally ignored.
-- There is no `rust-toolchain` file, minimum supported Rust version declaration, rustfmt configuration, Clippy configuration, CI workflow, or release/deployment configuration.
+- `.github/workflows/ci.yml`: GitHub Actions CI checks formatting, compiles all targets, builds the binary, and runs unit tests on stable Rust across Linux, macOS, and Windows. It runs on pushes to `master` and `ci/*` branches and on pull requests targeting `master`; the example integration tests are not run because they require external PDF conversion tools.
+- There is no `rust-toolchain` file, minimum supported Rust version declaration, rustfmt configuration, Clippy configuration, or release/deployment configuration.
 
 The only direct Rust dependency is `zip` version 2 with default features disabled and the `deflate` feature enabled. XML and image metadata are handled with hand-written code rather than XML or image libraries.
 
@@ -150,4 +151,4 @@ For tests that read or write files, use unique temporary directories and clean t
 
 ## Release and deployment
 
-There is no automated publishing or deployment process. Distribution is currently the Cargo-built native CLI. Use `cargo build --release` for a local optimized artifact. Do not assume CI checks, crates.io publication, installers, containers, or a server deployment exist unless they are added to the repository and documented here.
+There is no automated publishing or deployment process. Distribution is currently the Cargo-built native CLI. Use `cargo build --release` for a local optimized artifact. GitHub Actions provides cross-platform build checks, but do not assume crates.io publication, installers, containers, or a server deployment exist unless they are added to the repository and documented here.
