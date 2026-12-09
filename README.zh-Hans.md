@@ -191,7 +191,7 @@ cargo fmt --check
 cargo test --test examples
 ```
 
-项目采用单一 Rust 二进制 crate。主要阶段包括 `token.rs`（词法分析）、`engine.rs`（宏展开及文档类/宏包加载）、`parse.rs`（文档语义）、`math.rs`（OMML）、`bib.rs`（参考文献及样式回退）、`bst.rs`（BibTeX 样式解释器）、`aux.rs`（两遍编译数据）和 `docx.rs`（OOXML/DOCX 输出）。
+项目采用单一 Rust 二进制 crate。主要阶段包括 `token.rs`（词法分析）、`engine.rs`（宏展开及文档类/宏包加载）、`parse.rs`（文档语义）、`math.rs`（OMML）、`bib.rs`（参考文献及样式回退）、`bst.rs`（BibTeX 样式解释器）、`auxiliary.rs`（两遍编译数据）和 `docx.rs`（OOXML/DOCX 输出）。
 
 仓库中已提交的 `.docx` 示例仅用于展示，并不是测试套件进行比较的黄金文件。
 

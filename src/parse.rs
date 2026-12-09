@@ -2,7 +2,7 @@
 //! Handles document structure (sections, lists, floats, tables), inline
 //! formatting, cross-references, citations, acronyms and bibliography hooks.
 
-use crate::aux::AuxData;
+use crate::auxiliary::AuxData;
 use crate::bib::{self, BibState};
 use crate::engine::*;
 use crate::math;

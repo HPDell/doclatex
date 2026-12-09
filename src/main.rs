@@ -1,4 +1,4 @@
-mod aux;
+mod auxiliary;
 mod bib;
 mod bst;
 mod docx;
@@ -9,7 +9,7 @@ mod parse;
 mod progress;
 mod token;
 
-use aux::AuxData;
+use auxiliary::AuxData;
 use bib::BibState;
 use engine::{Expander, State};
 use progress::Progress;

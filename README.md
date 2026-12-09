@@ -191,7 +191,7 @@ The integration tests read only checked-in sources and assets from `examples/`. 
 cargo test --test examples
 ```
 
-The implementation is a single Rust binary crate. Its main stages are `token.rs` (lexing), `engine.rs` (macro expansion and class/package loading), `parse.rs` (document semantics), `math.rs` (OMML), `bib.rs` (bibliographies and style fallback), `bst.rs` (BibTeX style interpreter), `aux.rs` (two-pass data), and `docx.rs` (OOXML/DOCX output).
+The implementation is a single Rust binary crate. Its main stages are `token.rs` (lexing), `engine.rs` (macro expansion and class/package loading), `parse.rs` (document semantics), `math.rs` (OMML), `bib.rs` (bibliographies and style fallback), `bst.rs` (BibTeX style interpreter), `auxiliary.rs` (two-pass data), and `docx.rs` (OOXML/DOCX output).
 
 The checked-in `.docx` examples are illustrative outputs, not golden files compared by the test suite.
 
